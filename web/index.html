@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crusty: compilador de C no navegador</title>
+<meta name="description" content="Write C and watch a compiler written in Rust turn it into x86-64 assembly, step by step, inside the browser.">
+<meta name="theme-color" content="#22302b">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%2322302b'/%3E%3Cpath d='M22 11a8 8 0 1 0 0 10' fill='none' stroke='%23f4a259' stroke-width='5'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>Crusty</h1>
+    <p id="lead"></p>
+  </div>
+  <nav>
+    <button id="language" class="link"></button>
+    <a id="docs" href="../"></a>
+    <a id="source-link" href="https://github.com/Bappoz/Crusty"></a>
+  </nav>
+</header>
+<main>
+  <section id="write">
+    <div class="bar">
+      <label for="example"></label>
+      <select id="example"></select>
+      <button id="run"></button>
+    </div>
+    <div id="editor">
+      <div id="gutter" aria-hidden="true"></div>
+      <textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+    </div>
+  </section>
+  <section id="read">
+    <fieldset id="levels"><legend></legend></fieldset>
+    <div role="tablist" id="tabs"></div>
+    <div id="paper" role="tabpanel" tabindex="0">
+      <ul id="problems" hidden></ul>
+      <pre id="listing"></pre>
+    </div>
+    <p id="status" role="status" aria-live="polite"></p>
+  </section>
+</main>
+<noscript>This page needs JavaScript and WebAssembly.</noscript>
+<script type="module" src="app.js"></script>
+</body>
+</html>

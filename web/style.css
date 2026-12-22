@@ -1,0 +1,64 @@
+/* Editor escuro de um lado; do outro, a listagem em formulário contínuo, como
+   os compiladores imprimiam. */
+:root {
+  --desk: #22302b; --desk-2: #1a2521; --chalk: #eef0e4; --dim: #a9b8ac; --rust: #f4a259;
+  --paper: #f7f5ea; --band: #dcebd9; --ink: #1d2320; --soft: #50605a; --red: #b3261e;
+  --row: 24px;
+  --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; background: var(--desk); color: var(--chalk); font: 16px/1.5 "Avenir Next", "Segoe UI", system-ui, sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 8px 40px; justify-content: space-between; align-items: end; padding: 22px clamp(16px, 3vw, 40px) 16px; }
+h1 { margin: 0; font-size: clamp(2.2rem, 5vw, 3.4rem); line-height: 1; letter-spacing: -.04em; color: var(--rust); }
+#lead { margin: 8px 0 0; max-width: 62ch; }
+nav { display: flex; flex-wrap: wrap; gap: 6px 22px; }
+a, .link { color: inherit; font: inherit; background: none; border: 0; padding: 9px 0; text-decoration: underline; text-underline-offset: 4px; cursor: pointer; }
+main { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 22px; padding: 0 clamp(16px, 3vw, 40px) 26px; }
+section { display: flex; flex-direction: column; min-width: 0; }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 76px; }
+select, #run { font: inherit; min-height: 44px; padding: 8px 12px; border-radius: 3px; cursor: pointer; }
+select { flex: 1; min-width: 0; color: var(--chalk); background: var(--desk-2); border: 1px solid var(--dim); }
+#run { background: var(--rust); color: var(--ink); border: 0; font-weight: 700; padding-inline: 22px; }
+#editor { flex: 1; display: grid; grid-template-columns: auto minmax(0, 1fr); min-height: 420px; background: var(--desk-2); overflow: hidden; }
+#gutter, #code { font: 14px/var(--row) var(--mono); padding: 14px 0; margin: 0; }
+#gutter { padding-inline: 14px 10px; text-align: right; color: var(--dim); overflow: hidden; user-select: none; white-space: pre; }
+#gutter .bad { background: var(--red); color: #fff; }
+#code { width: 100%; height: 100%; min-height: 420px; padding-left: 8px; border: 0; resize: none; background: none; color: var(--chalk); tab-size: 4; white-space: pre; overflow: auto; }
+:focus-visible { outline: 3px solid var(--rust); outline-offset: 2px; }
+#code:focus-visible { outline-offset: -3px; }
+
+#levels { border: 0; margin: 0; padding: 0; min-width: 0; min-height: 76px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; align-content: center; }
+legend { font-size: .86rem; color: var(--dim); padding: 0 0 2px; }
+#levels button { position: relative; overflow: hidden; min-height: 44px; padding: 4px 10px 9px; text-align: left; font: 600 .95rem/1.2 var(--mono); color: var(--chalk); background: var(--desk-2); border: 0; border-radius: 3px; cursor: pointer; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0 8px; }
+#levels small { font-weight: 400; font-size: .8rem; color: var(--dim); font-variant-numeric: tabular-nums; }
+#levels button::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 5px; background: var(--rust); transform-origin: left; transform: scaleX(var(--share, 0)); }
+#levels button[aria-pressed="true"] { background: var(--chalk); color: var(--ink); }
+#levels button[aria-pressed="true"] small { color: var(--soft); }
+#tabs { display: flex; gap: 4px; margin-top: 6px; }
+#tabs button { font: inherit; font-size: .95rem; font-weight: 600; min-height: 44px; padding: 8px 14px; border: 0; border-radius: 3px 3px 0 0; background: transparent; color: var(--chalk); cursor: pointer; }
+#tabs button[aria-selected="true"] { background: var(--paper); color: var(--ink); }
+#paper {
+  flex: 1 1 420px; min-height: 420px; height: 0; overflow: auto; color: var(--ink); padding: 0 26px 24px 46px; position: relative;
+  background:
+    radial-gradient(circle at 16px 12px, var(--desk) 5px, transparent 5.6px) 0 0 / 32px var(--row) repeat-y local,
+    repeating-linear-gradient(var(--paper) 0 calc(var(--row) * 3), var(--band) calc(var(--row) * 3) calc(var(--row) * 6)) local;
+}
+#listing { margin: 0; font: 14px/var(--row) var(--mono); tab-size: 4; min-width: max-content; }
+#listing .label { color: #8a3b12; font-weight: 700; }
+#listing .note { color: var(--soft); }
+#problems { list-style: none; margin: 0; padding: 0; }
+#problems button { display: block; width: 100%; text-align: left; font: 14px/var(--row) var(--mono); background: none; border: 0; padding: 10px 0; color: var(--ink); cursor: pointer; }
+#problems b { color: var(--red); }
+#problems .warning b { color: #7a4b00; }
+#status { margin: 0; padding: 10px 0 0; min-height: 34px; color: var(--dim); font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: no-preference) {
+  #levels button::after { transition: transform .45s cubic-bezier(.2, .8, .2, 1); }
+}
+@media (max-width: 860px) {
+  main { grid-template-columns: minmax(0, 1fr); }
+  #paper { height: auto; flex: none; max-height: 70vh; }
+  #editor { flex: none; height: 420px; }
+  #levels { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #paper { padding-left: 38px; } #listing { font-size: 12px; }
+  #tabs { overflow-x: auto; } #tabs button { padding-inline: 10px; white-space: nowrap; }
+}
