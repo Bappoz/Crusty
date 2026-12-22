@@ -1,25 +1,29 @@
 # Crusty — Compilador C em Rust
 
-Projeto da disciplina de Compiladores 1. Implementa um compilador para um subconjunto da linguagem C, escrito em Rust, com backend nativo x86-64 (System V ABI, Linux).
+Crusty lê um subconjunto de C, traduz para um código intermediário, otimiza e gera assembly x86-64 (System V ABI, Linux). Começou como projeto da disciplina de Compiladores 1.
 
-## Estágio atual
+**[Experimente no navegador](https://bappoz.github.io/Crusty/playground/)**: o compilador roda dentro da página (WebAssembly) e mostra a saída, o código intermediário e o assembly em cada nível de otimização.
 
-| Fase | Status |
-|------|--------|
-| Análise léxica | Completo |
-| Análise sintática | Completo |
-| Análise semântica | Completo |
-| IR (TAC) | Completo |
-| Otimizações (CSE, DCE, constant folding, copy propagation, LICM, inlining) | Completo |
-| Geração de código x86-64 | Completo para tipos inteiros, ponteiros, structs, arrays, globais e `double` (registradores XMM) |
+## O que funciona
 
-### Limitações conhecidas
+- Tipos `char`, `short`, `int`, `long` (com e sem sinal), `_Bool`, `float`, `double`, ponteiros, arrays de tamanho fixo (inclusive de várias dimensões), `struct` (aninhada, por valor e por ponteiro), `enum` e `typedef`.
+- Todas as estruturas de controle, `&&` e `||` com curto-circuito, ternário, vírgula, `sizeof`, casts e inicializadores com chaves.
+- Globais, `static` local, protótipos, recursão e chamadas com qualquer número de argumentos.
+- `#define` (com e sem parâmetros), `#undef` e `#include` dos cabeçalhos padrão mais comuns.
+- `printf` com o formato conferido em compilação, mais partes de `stdlib.h`, `string.h` e `math.h`.
 
-- **`float` não tem codegen.** `double` já é suportado pelo backend x86-64 (registradores XMM, issue [#172](https://github.com/Bappoz/Crusty/issues/172)), mas `float` ainda não — o analisador semântico aceita e tipa `float`, mas o backend ainda não emite o código correspondente. Programas que usam `float` falham com `error: code generation` no estágio final; use `double` no lugar.
-- O modo REPL interativo (executar `crusty` sem argumentos) não está implementado.
-- `--dump-ir` ainda não imprime a IR (placeholder).
+### Como sabemos que está certo
 
-Fora isso, o pipeline completo (lexer → parser → análise semântica → IR → otimizações → assembly x86-64 → executável ELF via `gcc`) funciona ponta a ponta para um subconjunto relevante de C: tipos inteiros, `char` e `double`, ponteiros, structs, arrays de tamanho fixo, enums, typedefs, variáveis globais, todas as estruturas de controle (`if`/`while`/`do-while`/`for`/`switch`) e chamadas de função.
+O mesmo programa é compilado pelo gcc e pelo Crusty, e os dois precisam imprimir a mesma coisa e terminar com o mesmo código. Isso vale para cada nível de otimização, no executável e no interpretador, com os programas de `tests/programs/` e com programas C gerados ao acaso a cada `cargo test`. Detalhes em [TESTER.md](TESTER.md).
+
+### O que ainda não existe
+
+- `#if`, `#ifdef` e `#include "arquivo.h"` (são recusados com erro, não ignorados).
+- `union`, `goto`, campos de bits, ponteiro para função, arrays de tamanho variável, `long double`.
+- Funções próprias com número variável de argumentos.
+- Compilação de vários arquivos em uma chamada: gere os `.o` com `--emit=obj` e una com o `gcc`.
+
+O `gcc` é usado só para montar e linkar o assembly que o Crusty gera.
 
 ## Estrutura do projeto
 
@@ -28,12 +32,13 @@ src/
 ├── lexer/       Análise léxica — transforma código-fonte em tokens
 ├── parser/      Análise sintática — constrói a AST via Pratt parsing
 ├── analyser/    Análise semântica — tabela de símbolos, escopos, verificação de tipos
-├── ir/          Geração e lowering da IR intermediária (TAC)
-├── codegen/     Geração de código — otimizações sobre TAC (inter/) e backend x86-64 (last/)
+├── ir/          Código intermediário (TAC) com tipos, grafo de fluxo e interpretador
+├── codegen/     Otimizações sobre a TAC (inter/), alocação de registradores e backend x86-64 (last/)
 ├── common/      Estruturas compartilhadas: AST, erros, spans, utilitários
 ├── examples/    Arquivos .c de exemplo usados em testes e demonstrações
 └── tests/       Testes unitários por módulo
-tests/           Testes de integração e smoke tests (ponta a ponta, com gcc)
+tests/           Testes de integração, de ponta a ponta e comparação com o gcc
+web/             Página do playground
 docs/            Documentação técnica de cada fase do compilador
 ```
 
@@ -62,12 +67,14 @@ Principais flags (lista completa em `crusty` sem argumentos):
 |---|---|
 | `--dump-tokens` | Lista os tokens emitidos pelo lexer |
 | `--dump-ast` | Imprime a AST |
+| `--dump-ir` | Imprime o código intermediário já otimizado |
+| `--run` | Executa no interpretador, sem gerar arquivo nem precisar do `gcc` |
 | `--only-lex` / `--only-parse` / `--only-semantic` | Para o pipeline no estágio indicado |
 | `-S`, `--emit-asm` / `--emit=asm` | Para após emitir o assembly x86-64 (`.s`) |
 | `--emit=obj` | Para após montar o objeto (`.o`), sem linkar |
 | `--emit=exe` | Monta e linka um executável ELF rodável (padrão) |
 | `-o <arquivo>`, `--out-dir <dir>`, `--out-name <nome>` | Controlam o caminho/nome de saída |
-| `-O0`\|`-O1`\|`-O2`\|`-O3`, `--opt-level <n>` | Nível de otimização aplicado à IR |
+| `-O0`\|`-O1`\|`-O2`\|`-O3`, `--opt-level <n>` | Nível de otimização (a partir de `-O1`, usa registradores) |
 
 Exemplo gerando e executando um binário:
 
@@ -79,7 +86,8 @@ cargo run --release -- src/examples/simple.c -o /tmp/simple
 ## Funcionalidades implementadas
 
 **Lexer**
-- Literais inteiros (decimal, octal, hexadecimal), float, string e char
+- Literais inteiros (decimal, octal, hexadecimal) com o tipo que o C manda, float, string e char
+- Macros com e sem parâmetros
 - Todos os operadores C: aritméticos, relacionais, lógicos, bitwise, atribuição composta, `->`, `++`, `--`
 - 30+ palavras-chave: `if`, `while`, `for`, `do`, `switch`, `typedef`, `enum`, `struct`, `sizeof`, etc.
 - Rastreamento de spans (linha/coluna) para mensagens de erro precisas
@@ -99,21 +107,30 @@ cargo run --release -- src/examples/simple.c -o /tmp/simple
 - Registro de variantes de enum como constantes `int`
 - Inferência de tipo para expressões
 - Verificação de tipo em atribuições e operações binárias
-- Promoção numérica implícita (Double > Float > Long > Int)
+- Conversões aritméticas usuais, com sinal
+- Conferência do formato do `printf` com os argumentos
 - Detecção de atribuição a `const`
 
-**IR e otimizações**
-- Lowering de AST para TAC (Three-Address Code), incluindo arrays fixos, structs e globais
-- Pipeline de otimização configurável por nível (`-O0`..`-O3`): constant folding, common subexpression elimination, dead code elimination, copy propagation, loop-invariant code motion, inlining
+**Código intermediário e otimizações**
+- TAC (código de três endereços) em que toda operação tem tipo e largura; dá para ver com `--dump-ir`
+- Os passes repetem até nada mudar:
+
+| Nível | Passes |
+|---|---|
+| `-O0` | nenhum; cada valor tem lugar fixo na pilha |
+| `-O1` | cálculo de constantes e eliminação de código morto |
+| `-O2` | mais propagação de cópias e reaproveitamento de expressões repetidas |
+| `-O3` | mais remoção de contas invariantes dos laços e inlining |
 
 **Backend x86-64**
-- Convenção de chamada System V ABI (inteiros/ponteiros em `rdi`..`r9`/`rax`, `double` em `xmm0`..`xmm7`)
-- Endereço de variáveis, indexação de array, acesso a membro de struct (`.`, `->`), address-of/deref
-- Aritmética, comparações e literais de `double` via registradores XMM (`addsd`/`subsd`/`mulsd`/`divsd`/`ucomisd`)
-- `sizeof` em tempo de compilação
-- Variáveis globais com acesso RIP-relative
-- Peephole optimizer sobre o assembly emitido
+- Convenção System V: inteiros em `rdi`..`r9`, ponto flutuante em `xmm0`..`xmm7`, o resto na pilha
+- Alocação de registradores por varredura linear, que dá prioridade ao que é usado dentro de laços
+- Comparação e desvio emitidos juntos, comparações de ponto flutuante corretas com NaN
+- Otimizador peephole sobre o assembly emitido
 - Emissão de `.s`, montagem de `.o` e link de executável via `gcc`
+
+**Interpretador**
+- Executa a mesma TAC com memória conferida: ponteiro nulo, `free` duplicado e recursão sem fim viram mensagem de erro
 
 ## Testes
 
@@ -122,7 +139,7 @@ Cobertura completa (testes unitários e testes com arquivos `.c` reais, executad
 Resumo rápido:
 
 ```bash
-cargo test --all          # ~361 testes (unitários + integração + smoke e2e)
+cargo test --all          # unitários, integração, ponta a ponta e comparação com o gcc
 cargo clippy -- -D warnings
 cargo fmt --check
 ```
