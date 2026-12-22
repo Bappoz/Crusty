@@ -13,6 +13,7 @@ nav:
     - Representação Intermediária: intermediate-representation.md
     - Otimização: optimization.md
     - Geração de Código: code-generation.md
+  - Playground: https://bappoz.github.io/Crusty/playground/
   - Referências:
     - Precedência de Operadores C: c_operator_precedence.md
 

@@ -1,75 +1,44 @@
 # Otimização
 
-**Status:** Parcialmente implementada
+**Status:** Concluída
 
-## Visão Geral
+Os passes reescrevem a [representação intermediária](intermediate-representation.md) para que o programa faça a mesma coisa com menos instruções. Dá para ver o efeito de cada nível no [playground](https://bappoz.github.io/Crusty/playground/?example=invariant) ou com `crusty arquivo.c --dump-ir -O2`.
 
-A etapa de otimização em Crusty atua sobre o Código de Três Endereços (TAC - *Three-Address Code*). Seu objetivo é reescrever a representação intermediária gerada pela fase de *lowering* para produzir um código equivalente, porém com execução mais eficiente e enxuta.
+## Níveis
 
-A otimização é dividida em duas abordagens no projeto: uma **pipeline principal**, que atua iterativamente de maneira direta sobre `Vec<TacInstr>`, e uma arquitetura baseada no `PassManager`, que utiliza um modelo abstrato legado intra-bloco para orquestrar os diferentes níveis clássicos de otimização.
+| Nível | Passes |
+|:---:|---|
+| **`O0`** | Nenhum |
+| **`O1`** | `constant-fold` e `dead-code-elimination` |
+| **`O2`** | `O1`, `copy-propagation` e `common-subexpression-elimination` |
+| **`O3`** | `O2`, `loop-invariant-code-motion` e `inlining` |
 
----
+O `PassManager` repete a lista até nenhum passe mudar o programa (no máximo 20 rodadas), porque um passe abre caminho para outro. A partir de `O1` o backend também usa o alocador de registradores.
 
-## Pipeline Principal (`src/codegen/inter/optimizations.rs`)
-
-A integração efetiva do módulo com a IR baseada em `TacInstr` acontece através desta pipeline. O ponto de entrada é:
+Todo passe implementa o mesmo *trait*:
 
 ```rust
-pub fn optimize_function(instrs: &mut Vec<TacInstr>)
+pub trait OptPass {
+    fn name(&self) -> &'static str;
+    fn run(&self, program: &mut TacProgram) -> bool; // true se algo mudou
+}
 ```
 
-Esta função aplica três tipos de passes iterativamente dentro de um loop, repetindo as transformações até atingir um **ponto fixo** — momento em que nenhuma instrução do código sofre modificações.
+## Passes (`src/codegen/inter/opt/`)
 
-A ordem de execução de cada ciclo de otimização é:
-1. **Constant Folding**
-2. **Constant Propagation**
-3. **Dead Code Elimination (DCE)**
+- **`constant-fold`** calcula operações, conversões e desvios com operandos constantes, usando a mesma aritmética do interpretador (`src/ir/eval.rs`). Também simplifica `x + 0` e `x * 1` e troca multiplicação, divisão e resto sem sinal por potência de dois por deslocamentos e máscaras. Divisão por zero fica para a execução. Identidades não valem para ponto flutuante.
+- **`dead-code-elimination`** remove blocos inalcançáveis, desvios redundantes, valores que ninguém lê e variáveis que só recebem escrita. Usa a análise de vivacidade de `src/codegen/inter/flow.rs`. Chamadas ficam, mesmo com o resultado descartado.
+- **`copy-propagation`** troca uma cópia pelo valor original. Na função inteira, só para valores escritos uma única vez; dentro de um bloco, até a próxima escrita na origem ou no destino.
+- **`common-subexpression-elimination`** reaproveita, dentro de um bloco, contas e leituras já feitas. Uma escrita por ponteiro ou uma chamada invalida as leituras que ela pode ter mudado.
+- **`loop-invariant-code-motion`** encontra os laços pelos dominadores e leva para antes deles o que dá o mesmo resultado em toda volta. Divisão só sai se o divisor for constante e seguro, porque o laço pode não rodar nenhuma vez.
+- **`inlining`** copia para dentro de quem chama as funções pequenas que não chamam outras funções do programa.
 
-### Análise de Vivacidade (*Liveness Analysis*)
+## Como os passes são conferidos
 
-O passe de eliminação de código morto depende do conhecimento sobre o tempo de vida (*liveness*) das variáveis temporárias. Para garantir que atribuições usadas após ramificações do fluxo de controle (como num `if`/`else`) não sejam acidentalmente excluídas, executa-se a função `compute_liveness(instrs)`.
+`src/tests/lower_test.rs` testa cada passe sozinho, inclusive os casos em que ele **não** pode agir. `tests/differential_test.rs` compara todos os níveis com o gcc em programas fixos e aleatórios.
 
-Ela trabalha da seguinte forma:
-1. Identifica blocos básicos dividindo a sequência linear de instruções (pela detecção de líderes, idêntico à construção do CFG em `build_cfg`).
-2. Propaga iterativamente conjuntos de variáveis ativas (*live-in* e *live-out*) entre os blocos, resolvendo as equações de fluxo de dados até convergirem (ponto fixo).
-3. Produz o mapa exato de temporários vivos por instrução.
+## Limites
 
-### Passes Implementados na Pipeline Principal
-
-- **`constant_fold` (Dobramento de Constantes):**  
-  Inspeciona instruções binárias (`BinOp`). Caso os dois operandos sejam do tipo `ConstValue::Int`, efetua a operação matemática na própria compilação e substitui a instrução por um `Copy` da constante resultante. A aritmética conta com checagens seguras (`checked_*`): tentativas de divisão/módulo por zero e deslocamentos de bits inválidos não são "dobrados".
-- **`constant_propagation` (Propagação de Constantes):**  
-  Rastreia atribuições de literais (`Copy { dst: Temp, src: Const }`). Todos os usos sequenciais daquele temporário são diretamente substituídos pela respectiva constante. Se houver uma redefinição de valor para o `Temp` mapeado, ele é invalidado do cache de propagação.
-- **`dead_code_eliminate` (Eliminação de Código Morto):**  
-  Desarta cálculos dispensáveis ou não consumidos. Utiliza a informação advinda do `compute_liveness` para verificar se uma instrução de atribuição (`BinOp`, `UnOp` ou `Copy` para um `Temp`) será lida no futuro. Se o destino nunca for acessado, a instrução é excluída. São preservadas ramificações de código (`Jump`, `CondJump`, `Label`), efeitos no programa (`Call`, `Return`) e manipulação de variáveis/memória (locais com `Var`, globais com `Global` e referências/ponteiros com `Deref`).
-
----
-
-## PassManager e CFG Legado (`src/codegen/inter/opt/`)
-
-A codebase também carrega uma implementação alternativa intra-bloco para os passes, que utilizam tipos legados (`Assign`/`Binary`/`Nop`). O `PassManager` juntamente com o *trait* `OptPass` comandam a orquestração desses passes. 
-
-Eles são selecionados através de uma escala de `OptLevel`, baseada em argumentos vindos da Interface de Linha de Comando (`-O0` a `-O3` / `--opt-level`):
-
-| Nível | Passes Registrados |
-|:---:|---|
-| **`O0`** | Nenhum passe ativado |
-| **`O1`** | `constant-fold` + `dead-code-elimination` |
-| **`O2`** | `O1` + `copy-propagation` + `common-subexpression-elimination` |
-| **`O3`** | `O2` + `loop-invariant-code-motion` + `inlining` |
-
-### Comportamento e Otimizações de Nível `O2`
-
-Além dos passes de propagação e dobramento usuais (adaptados a este CFG paralelo), o nível `O2` traz transformações ausentes na pipeline baseada no TAC real:
-- **`dead-code-elimination`:** Remove diretamente as instruções inoperantes (`Nop`) acumuladas na edição do bloco.
-- **`common-subexpression-elimination` (CSE - Eliminação de Subexpressão Comum):** Executado de forma **local/intra-bloco**. O passe lembra qual temporário (`dst`) armazenou o resultado computado para uma operação redundante como `(lhs, op, rhs)`. Redefinir variáveis usadas quebra a redundância, inviabilizando o rastreio daquela subexpressão.
-
----
-
-## Limitações Conhecidas (Trabalhos Futuros)
-
-!!! warning "Recursos fora do escopo da implementação atual"
-    - Integração de `OptLevel` CLI para rodar explicitamente dentro do *Lowering/TAC Main Pipeline* — o PassManager legado encontra-se estagnado perante os stubs não funcionais.
-    - Otimizações pesadas atreladas a `O3`: `loop-invariant-code-motion` (Movimentação de Invariantes em Loop) e `inlining` (Inclusão Inline de Funções) respondem `false` (passivos inativos).
-    - Análise global para a **CSE**: A eliminação de subexpressão comum no PassManager não propaga árvores entre os dominadores de blocos básicos (Available Expressions / Inter-bloco). A atual verificação é estritamente local (intra-bloco).
-
+- A eliminação de subexpressões não atravessa blocos.
+- O inlining não entra em funções que chamam outras funções do programa.
+- Não há desenrolamento de laços nem vetorização.

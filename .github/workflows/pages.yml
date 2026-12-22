@@ -1,8 +1,10 @@
+# Publica a documentação (branch gh-pages) e o playground (branch master) juntos.
+# O mesmo arquivo existe nas duas branches: um push em qualquer uma atualiza o site.
 name: Deploy GitHub Pages
 
 on:
   push:
-    branches: ["gh-pages"]
+    branches: ["master", "gh-pages"]
 
 permissions:
   contents: read
@@ -20,14 +22,31 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout docs
         uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: docs-site
+
+      - name: Checkout compiler
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          path: compiler
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Install MkDocs + Cinder theme
         run: pip install mkdocs mkdocs-cinder
 
-      - name: Build site
+      - name: Build docs
         run: mkdocs build --strict
+        working-directory: docs-site
+
+      - name: Build playground
+        run: sh compiler/web/build.sh "$GITHUB_WORKSPACE/docs-site/site/playground"
 
       - name: Setup Pages
         uses: actions/configure-pages@v4
@@ -35,7 +54,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: "./site"
+          path: "./docs-site/site"
 
       - name: Deploy to GitHub Pages
         id: deployment

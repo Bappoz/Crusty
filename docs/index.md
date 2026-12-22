@@ -3,6 +3,8 @@
 O **Crusty** é um compilador de C desenvolvido como projeto acadêmico na disciplina de Compiladores 1.
 Seu objetivo é transformar código-fonte C em código executável passando por todas as fases clássicas de um compilador moderno.
 
+**[Experimente no navegador](https://bappoz.github.io/Crusty/playground/)**: escreva C e veja a saída, o código intermediário e o assembly em cada nível de otimização.
+
 ## Pipeline de Compilação
 
 | # | Fase | Status |
@@ -34,9 +36,10 @@ src/
 ├── ir/             # Representação Intermediária (TAC, lowering, CFG)
 │   ├── tac.rs
 │   ├── lower.rs
-│   └── cfg.rs
+│   ├── cfg.rs
+│   └── interp.rs   # Interpretador (--run e playground)
 ├── codegen/        # Geração de Código
-│   ├── inter/      # Otimizador (DCE, propagation, constant folding, etc)
+│   ├── inter/      # Otimizador sobre a TAC
 │   ├── last/       # Backend final (assembly x86-64, stack frames)
 │   └── reg_alloc.rs
 ├── common/         # Estruturas compartilhadas
@@ -54,7 +57,7 @@ src/
 |------------|-----------|---------------|
 | Linguagem | Rust | Segurança de memória e sistema de tipos expressivo |
 | Leitura de arquivo | memmap2 | Memory-mapped I/O para arquivos grandes |
-| Testes | Rust built-in | 165 testes unitários com `#[test]` |
+| Testes | Rust built-in + gcc | Testes por fase e comparação da saída com a do gcc |
 
 ## Recuperação de Erros
 
