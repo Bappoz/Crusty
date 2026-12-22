@@ -1,14 +1,9 @@
-use std::collections::HashMap;
+//! Reaproveita, dentro de um bloco, expressões e leituras já calculadas.
 
-use super::OptPass;
-use crate::codegen::inter::{BinaryOp, Cfg, Instruction, Value};
+use super::{each_function, OptPass};
+use crate::ir::cfg::build_cfg;
+use crate::ir::tac::{Operand, TacInstr, TacProgram, Ty};
 
-/// Eliminacao local (intra-bloco) de subexpressoes comuns.
-///
-/// Para cada bloco basico, mantem um mapa das expressoes `lhs op rhs` ja
-/// computadas. Quando a mesma expressao aparece de novo sem que `lhs`/`rhs`
-/// tenham sido modificados, a instrucao redundante e removida e os usos
-/// futuros do seu destino sao reescritos para o destino ja calculado.
 pub struct CsePass;
 
 impl OptPass for CsePass {
@@ -16,212 +11,119 @@ impl OptPass for CsePass {
         "common-subexpression-elimination"
     }
 
-    fn run(&self, cfg: &mut Cfg) -> bool {
-        let mut changed = false;
-
-        for block in &mut cfg.blocks {
-            changed |= eliminate_in_block(&mut block.instructions);
-        }
-
-        changed
+    fn run(&self, program: &mut TacProgram) -> bool {
+        each_function(program, |func| {
+            let mut cfg = build_cfg(func);
+            let mut changed = false;
+            for block in &mut cfg.blocks {
+                changed |= eliminate(&mut block.instrs);
+            }
+            func.instrs = cfg.into_instrs();
+            changed
+        })
     }
 }
 
-type AvailableExprs = HashMap<(Value, BinaryOp, Value), String>;
+/// Um valor que ainda está em `result` se nada do que ele leu mudou.
+struct Available {
+    /// Para uma leitura, `Load` com destino neutro; senão a própria operação.
+    expr: TacInstr,
+    result: Operand,
+}
 
-fn eliminate_in_block(instructions: &mut Vec<Instruction>) -> bool {
+fn eliminate(instrs: &mut [TacInstr]) -> bool {
+    let mut available: Vec<Available> = Vec::new();
     let mut changed = false;
-    let mut available: AvailableExprs = HashMap::new();
-    let mut rename: HashMap<String, String> = HashMap::new();
-    let mut result = Vec::with_capacity(instructions.len());
 
-    for instruction in instructions.drain(..) {
-        match instruction {
-            Instruction::Binary { dst, op, lhs, rhs } => {
-                let lhs = resolve(&rename, lhs);
-                let rhs = resolve(&rename, rhs);
+    for instr in instrs {
+        let expr = expression(instr);
+        let found = expr
+            .as_ref()
+            .and_then(|(expr, _)| available.iter().find(|known| known.expr == *expr));
+        let reused = found.map(|known| known.result.clone());
+        if let (Some(src), Some(dst), Some((_, ty))) = (&reused, instr.def(), &expr) {
+            *instr = TacInstr::Copy {
+                dst,
+                src: src.clone(),
+                ty: *ty,
+            };
+            changed = true;
+        }
 
-                invalidate(&mut available, &mut rename, &dst);
-
-                let key = (lhs.clone(), op, rhs.clone());
-                if let Some(cached) = available.get(&key) {
-                    rename.insert(dst, cached.clone());
-                    changed = true;
-                    continue;
-                }
-
-                available.insert(key, dst.clone());
-                result.push(Instruction::Binary { dst, op, lhs, rhs });
+        match instr {
+            TacInstr::Store { addr, .. } => {
+                let addr = addr.clone();
+                available.retain(|known| !may_clobber(&addr, &known.expr));
             }
-            Instruction::Assign { dst, value } => {
-                let value = resolve(&rename, value);
-                invalidate(&mut available, &mut rename, &dst);
-                result.push(Instruction::Assign { dst, value });
+            TacInstr::Call { .. } | TacInstr::CopyBlock { .. } | TacInstr::ZeroBlock { .. } => {
+                available.retain(|known| !matches!(known.expr, TacInstr::Load { .. }));
             }
-            other => result.push(other),
+            _ => {}
+        }
+        if let Some(written) = instr.def() {
+            available
+                .retain(|known| known.result != written && !known.expr.uses().contains(&&written));
+        }
+
+        if reused.is_some() {
+            continue;
+        }
+        if let (Some((expr, _)), Some(result)) = (expr, instr.def()) {
+            // `t = t + 1` não deixa `t + 1` disponível: `t` já é outro.
+            if !expr.uses().contains(&&result) {
+                available.push(Available { expr, result });
+            }
+        }
+        // O que acabou de ser gravado não precisa ser lido de volta.
+        if let TacInstr::Store { addr, src, ty } = instr {
+            available.push(Available {
+                expr: load(addr.clone(), *ty),
+                result: src.clone(),
+            });
         }
     }
-
-    *instructions = result;
     changed
 }
 
-fn resolve(rename: &HashMap<String, String>, value: Value) -> Value {
-    match value {
-        Value::Temp(name) => {
-            let mut current = name;
-            while let Some(next) = rename.get(&current) {
-                if *next == current {
-                    break;
-                }
-                current = next.clone();
+fn load(addr: Operand, ty: Ty) -> TacInstr {
+    TacInstr::Load {
+        dst: crate::ir::tac::TempId(0),
+        addr,
+        ty,
+    }
+}
+
+/// Forma canônica do cálculo de `instr`, sem o destino, e o tipo do resultado.
+fn expression(instr: &TacInstr) -> Option<(TacInstr, Ty)> {
+    let mut expr = instr.clone();
+    let ty = match &mut expr {
+        TacInstr::BinOp { dst, op, ty, .. } => {
+            dst.0 = 0;
+            if crate::ir::eval::is_comparison(op) {
+                Ty::I32
+            } else {
+                *ty
             }
-            Value::Temp(current)
         }
-        other => other,
-    }
-}
-
-/// Remove do cache qualquer expressao disponivel que dependa de `name`,
-/// seja como operando ou como destino ja calculado, pois `name` esta
-/// sendo redefinido.
-fn invalidate(available: &mut AvailableExprs, rename: &mut HashMap<String, String>, name: &str) {
-    available.retain(|(lhs, _, rhs), cached| {
-        !references(lhs, name) && !references(rhs, name) && cached != name
-    });
-    rename.retain(|_, target| target != name);
-}
-
-fn references(value: &Value, name: &str) -> bool {
-    matches!(value, Value::Temp(n) if n == name)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::codegen::inter::BasicBlock;
-
-    fn binary(dst: &str, op: BinaryOp, lhs: Value, rhs: Value) -> Instruction {
-        Instruction::Binary {
-            dst: dst.to_string(),
-            op,
-            lhs,
-            rhs,
+        TacInstr::UnOp { dst, ty, .. } | TacInstr::Load { dst, ty, .. } => {
+            dst.0 = 0;
+            *ty
         }
-    }
+        TacInstr::Cast { dst, to, .. } => {
+            dst.0 = 0;
+            *to
+        }
+        _ => return None,
+    };
+    Some((expr, ty))
+}
 
-    #[test]
-    fn eliminates_repeated_expression_in_same_block() {
-        let mut block = BasicBlock::new("entry");
-        block.instructions.push(binary(
-            "t1",
-            BinaryOp::Add,
-            Value::Temp("a".into()),
-            Value::Temp("b".into()),
-        ));
-        block.instructions.push(binary(
-            "t2",
-            BinaryOp::Add,
-            Value::Temp("a".into()),
-            Value::Temp("b".into()),
-        ));
-        block.instructions.push(Instruction::Assign {
-            dst: "y".to_string(),
-            value: Value::Temp("t2".into()),
-        });
-
-        let changed = eliminate_in_block(&mut block.instructions);
-
-        assert!(changed);
-        assert_eq!(
-            block.instructions,
-            vec![
-                binary(
-                    "t1",
-                    BinaryOp::Add,
-                    Value::Temp("a".into()),
-                    Value::Temp("b".into())
-                ),
-                Instruction::Assign {
-                    dst: "y".to_string(),
-                    value: Value::Temp("t1".into()),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn does_not_eliminate_when_operand_is_redefined_between_uses() {
-        let mut block = BasicBlock::new("entry");
-        block.instructions.push(binary(
-            "t1",
-            BinaryOp::Add,
-            Value::Temp("a".into()),
-            Value::Temp("b".into()),
-        ));
-        block.instructions.push(Instruction::Assign {
-            dst: "a".to_string(),
-            value: Value::Int(5),
-        });
-        block.instructions.push(binary(
-            "t2",
-            BinaryOp::Add,
-            Value::Temp("a".into()),
-            Value::Temp("b".into()),
-        ));
-
-        let changed = eliminate_in_block(&mut block.instructions);
-
-        assert!(!changed);
-        assert_eq!(block.instructions.len(), 3);
-    }
-
-    #[test]
-    fn keeps_different_expressions_in_cache_independently() {
-        let mut block = BasicBlock::new("entry");
-        block.instructions.push(binary(
-            "x",
-            BinaryOp::Mul,
-            Value::Temp("a".into()),
-            Value::Temp("b".into()),
-        ));
-        block.instructions.push(binary(
-            "y",
-            BinaryOp::Sub,
-            Value::Temp("a".into()),
-            Value::Temp("d".into()),
-        ));
-
-        let changed = eliminate_in_block(&mut block.instructions);
-
-        assert!(!changed);
-        assert_eq!(block.instructions.len(), 2);
-    }
-
-    #[test]
-    fn pass_reports_changes_across_multiple_blocks() {
-        let mut cfg = Cfg::new();
-
-        let mut block = BasicBlock::new("entry");
-        block.instructions.push(binary(
-            "t1",
-            BinaryOp::Add,
-            Value::Temp("a".into()),
-            Value::Temp("b".into()),
-        ));
-        block.instructions.push(binary(
-            "t2",
-            BinaryOp::Add,
-            Value::Temp("a".into()),
-            Value::Temp("b".into()),
-        ));
-        cfg.add_block(block);
-
-        let pass = CsePass;
-        let changed = pass.run(&mut cfg);
-
-        assert!(changed);
-        assert_eq!(cfg.blocks[0].instructions.len(), 1);
-        assert!(!pass.run(&mut cfg));
-    }
+/// Gravar em `addr` pode mudar o que `expr` leu? Só dois objetos com nomes
+/// diferentes são certamente distintos; um ponteiro pode apontar para qualquer um.
+fn may_clobber(addr: &Operand, expr: &TacInstr) -> bool {
+    let TacInstr::Load { addr: read, .. } = expr else {
+        return false;
+    };
+    let named = |operand: &Operand| matches!(operand, Operand::Addr(_) | Operand::Global(_));
+    !(named(addr) && named(read) && addr != read)
 }

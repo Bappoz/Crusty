@@ -22,6 +22,10 @@ pub fn parse_stmt(parser: &mut Parser) -> Result<Stmt, CompilerError> {
         TokenKind::Do => parse_do_while(parser),
         TokenKind::For => parse_for(parser),
         TokenKind::Switch => parse_switch(parser),
+        TokenKind::Semicolon => {
+            let semi = parser.advance().clone();
+            Ok(Stmt::Block(Vec::new(), parser.span_of(&semi)))
+        }
         _ if declarations::starts_type(parser) => declarations::parse_var_decl(parser),
         _ => parse_expr_stmt(parser),
     }
@@ -53,7 +57,7 @@ fn parse_return(parser: &mut Parser) -> Result<Stmt, CompilerError> {
     let value = if parser.check(&TokenKind::Semicolon) {
         None
     } else {
-        Some(parser.parse_expr(0)?)
+        Some(parser.parse_full_expr()?)
     };
 
     let semi = parser
@@ -89,7 +93,7 @@ fn parse_if(parser: &mut Parser) -> Result<Stmt, CompilerError> {
     let kw = parser.expect(&TokenKind::If, "'if'")?.clone();
 
     parser.expect(&TokenKind::LeftParen, "'(' após if")?;
-    let cond = parser.parse_expr(0)?;
+    let cond = parser.parse_full_expr()?;
     parser.expect(&TokenKind::RightParen, "')' após condição do if")?;
 
     let then_branch = parse_stmt(parser)?;
@@ -113,7 +117,7 @@ fn parse_while(parser: &mut Parser) -> Result<Stmt, CompilerError> {
     let kw = parser.expect(&TokenKind::While, "'while'")?.clone();
 
     parser.expect(&TokenKind::LeftParen, "'(' após while")?;
-    let cond = parser.parse_expr(0)?;
+    let cond = parser.parse_full_expr()?;
     parser.expect(&TokenKind::RightParen, "')' após condição do while")?;
 
     let body = parse_stmt(parser)?;
@@ -130,7 +134,7 @@ fn parse_do_while(parser: &mut Parser) -> Result<Stmt, CompilerError> {
 
     parser.expect(&TokenKind::While, "'while' após corpo do do")?;
     parser.expect(&TokenKind::LeftParen, "'(' após while do do-while")?;
-    let cond = parser.parse_expr(0)?;
+    let cond = parser.parse_full_expr()?;
     parser.expect(&TokenKind::RightParen, "')' após condição do do-while")?;
     let semi = parser
         .expect(&TokenKind::Semicolon, "';' após do-while")?
@@ -151,7 +155,7 @@ fn parse_for(parser: &mut Parser) -> Result<Stmt, CompilerError> {
     } else if declarations::starts_type(parser) {
         Some(Box::new(declarations::parse_var_decl(parser)?))
     } else {
-        let expr = parser.parse_expr(0)?;
+        let expr = parser.parse_full_expr()?;
         let semi = parser
             .expect(&TokenKind::Semicolon, "';' após init do for")?
             .clone();
@@ -162,14 +166,14 @@ fn parse_for(parser: &mut Parser) -> Result<Stmt, CompilerError> {
     let cond = if parser.check(&TokenKind::Semicolon) {
         None
     } else {
-        Some(parser.parse_expr(0)?)
+        Some(parser.parse_full_expr()?)
     };
     parser.expect(&TokenKind::Semicolon, "';' após condição do for")?;
 
     let inc = if parser.check(&TokenKind::RightParen) {
         None
     } else {
-        Some(parser.parse_expr(0)?)
+        Some(parser.parse_full_expr()?)
     };
     parser.expect(&TokenKind::RightParen, "')' após cabeçalho do for")?;
 
@@ -183,7 +187,7 @@ fn parse_for(parser: &mut Parser) -> Result<Stmt, CompilerError> {
 fn parse_switch(parser: &mut Parser) -> Result<Stmt, CompilerError> {
     let kw = parser.expect(&TokenKind::Switch, "'switch'")?.clone();
     parser.expect(&TokenKind::LeftParen, "'(' após switch")?;
-    let expr = parser.parse_expr(0)?;
+    let expr = parser.parse_full_expr()?;
     parser.expect(&TokenKind::RightParen, "')' após expressão do switch")?;
 
     parser.expect(&TokenKind::LeftBrace, "'{' após switch")?;
@@ -241,7 +245,7 @@ fn parse_switch(parser: &mut Parser) -> Result<Stmt, CompilerError> {
 
 /// Parseia qualquer expressão seguida de `;`.
 fn parse_expr_stmt(parser: &mut Parser) -> Result<Stmt, CompilerError> {
-    let expr = parser.parse_expr(0)?;
+    let expr = parser.parse_full_expr()?;
     let expr_span = expr.span();
     let semi = parser
         .expect(&TokenKind::Semicolon, "';' após expressão")?

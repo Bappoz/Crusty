@@ -227,6 +227,17 @@ fn fmt_stmt(out: &mut String, stmt: &Stmt, prefix: &str, is_last: bool) {
                 }
             }
         }
+        Stmt::DeclList(decls, _) => {
+            out.push_str(&format!("{}{}DeclList\n", prefix, conn));
+            let m = decls.len();
+            for (j, s) in decls.iter().enumerate() {
+                fmt_stmt(out, s, &child_pfx, j == m - 1);
+            }
+        }
+        Stmt::StaticDecl(decl, _) => {
+            out.push_str(&format!("{}{}Static\n", prefix, conn));
+            fmt_stmt(out, decl, &child_pfx, true);
+        }
         Stmt::Break(_) => out.push_str(&format!("{}{}Break\n", prefix, conn)),
         Stmt::Continue(_) => out.push_str(&format!("{}{}Continue\n", prefix, conn)),
     }
@@ -318,6 +329,18 @@ fn fmt_expr(out: &mut String, expr: &Expr, prefix: &str, is_last: bool) {
         Expr::SizeofType(qty, _) => {
             out.push_str(&format!("{}{}SizeofType({})\n", prefix, conn, fmt_qty(qty)));
         }
+        Expr::InitList(items, _) => {
+            out.push_str(&format!("{}{}InitList\n", prefix, conn));
+            let m = items.len();
+            for (j, item) in items.iter().enumerate() {
+                fmt_expr(out, item, &child_pfx, j == m - 1);
+            }
+        }
+        Expr::Comma(first, second, _) => {
+            out.push_str(&format!("{}{}Comma\n", prefix, conn));
+            fmt_expr(out, first, &child_pfx, false);
+            fmt_expr(out, second, &child_pfx, true);
+        }
         Expr::Ternary(cond, then, else_, _) => {
             out.push_str(&format!("{}{}Ternary\n", prefix, conn));
             fmt_expr(out, cond, &child_pfx, false);
@@ -356,6 +379,7 @@ fn fmt_type(ty: &Type) -> String {
         Type::Float => "float".into(),
         Type::Double => "double".into(),
         Type::Void => "void".into(),
+        Type::Bool => "_Bool".into(),
         Type::Pointer(inner) => format!("{}*", fmt_type(inner)),
         Type::Array(inner, size) => match size {
             Some(size) => format!("{}[{size}]", fmt_type(inner)),

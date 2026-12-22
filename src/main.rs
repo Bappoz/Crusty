@@ -1,14 +1,15 @@
 use crusty::analyser::analyse_with_builtins;
-use crusty::codegen::inter::opt::{pipeline_for_level, OptLevel};
-use crusty::codegen::inter::Cfg;
-use crusty::codegen::last;
+use crusty::codegen::inter::opt::{optimize, OptLevel};
 use crusty::common::ast::pretty::pretty_program;
 use crusty::common::errors::report::{Report, ToReport};
 use crusty::common::input::source::SourceFile;
+use crusty::driver::assembly;
+use crusty::ir::interp;
 use crusty::ir::lower::lower_program;
 use crusty::lexer::scanner::Scanner;
 use crusty::parser::Parser;
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
@@ -23,7 +24,8 @@ fn main() -> std::io::Result<()> {
             eprintln!("Flags:");
             eprintln!("  --dump-tokens          List all tokens emitted by the lexer");
             eprintln!("  --dump-ast             Pretty-print the AST");
-            eprintln!("  --dump-ir              Dump TAC IR (not yet implemented)");
+            eprintln!("  --dump-ir              Print the optimized three-address code");
+            eprintln!("  --run                  Run the program in the built-in interpreter");
             eprintln!("  --only-lex             Stop after lexing");
             eprintln!("  --only-parse           Stop after parsing");
             eprintln!("  --only-semantic        Stop after semantic analysis");
@@ -84,6 +86,8 @@ struct CliArgs {
     dump_tokens: bool,
     dump_ast: bool,
     dump_ir: bool,
+    /// Executa no interpretador em vez de gerar um arquivo.
+    run: bool,
     only_lex: bool,
     only_parse: bool,
     only_semantic: bool,
@@ -101,6 +105,7 @@ impl CliArgs {
             dump_tokens: false,
             dump_ast: false,
             dump_ir: false,
+            run: false,
             only_lex: false,
             only_parse: false,
             only_semantic: false,
@@ -116,6 +121,7 @@ impl CliArgs {
                 "--dump-tokens" => cli.dump_tokens = true,
                 "--dump-ast" => cli.dump_ast = true,
                 "--dump-ir" => cli.dump_ir = true,
+                "--run" => cli.run = true,
                 "--only-lex" => cli.only_lex = true,
                 "--only-parse" => cli.only_parse = true,
                 "--only-semantic" => cli.only_semantic = true,
@@ -224,6 +230,15 @@ impl ToReport for LinkError {
     }
 }
 
+#[derive(Debug)]
+struct RuntimeError(String);
+
+impl ToReport for RuntimeError {
+    fn to_report(&self) -> Report {
+        Report::new(&format!("runtime error: {}", self.0))
+    }
+}
+
 fn run(source: SourceFile, args: &CliArgs) -> Result<(), Box<dyn ToReport>> {
     // ── Stage 1: Lex ─────────────────────────────────────────────────────────
     let mut scanner = Scanner::new(source);
@@ -240,10 +255,6 @@ fn run(source: SourceFile, args: &CliArgs) -> Result<(), Box<dyn ToReport>> {
             print_report(&d.to_report());
         }
         return Err(Box::new(DiagnosticError { count: lex_errors }));
-    }
-
-    if args.dump_ir {
-        eprintln!("=== IR (not yet implemented) ===");
     }
 
     if args.only_lex {
@@ -295,16 +306,28 @@ fn run(source: SourceFile, args: &CliArgs) -> Result<(), Box<dyn ToReport>> {
         return Ok(());
     }
 
-    // ── Stage 4: Optimization ────────────────────────────────────────────────
-    // A geração de TAC/CFG ainda não está integrada; a etapa de otimização
-    // opera sobre uma instância vazia de `Cfg` até essa integração existir.
-    let mut cfg = Cfg::new();
-    let opt_pipeline = pipeline_for_level(args.opt_level);
-    opt_pipeline.run(&mut cfg, 10);
+    // ── Stage 4: Lowering + otimização ───────────────────────────────────────
+    let mut tac = lower_program(&program).map_err(|e| Box::new(e) as Box<dyn ToReport>)?;
+    optimize(&mut tac, args.opt_level);
+
+    if args.dump_ir {
+        println!("=== IR ===");
+        print!("{tac}");
+    }
+
+    if args.run {
+        let execution = interp::run(&tac, interp::Limits::default());
+        std::io::stdout()
+            .write_all(&execution.output)
+            .map_err(|e| Box::new(IoError(e.to_string())) as Box<dyn ToReport>)?;
+        match execution.result {
+            Ok(code) => exit(code.into()),
+            Err(message) => return Err(Box::new(RuntimeError(message))),
+        }
+    }
 
     // ── Stage 5: Code generation (x86-64 / AT&T) ─────────────────────────────
-    let tac_program = lower_program(&program).map_err(|e| Box::new(e) as Box<dyn ToReport>)?;
-    let asm = last::emit_program(&tac_program).map_err(|e| Box::new(e) as Box<dyn ToReport>)?;
+    let asm = assembly(&tac, args.opt_level).map_err(|e| Box::new(e) as Box<dyn ToReport>)?;
 
     let output_path = output_path_for(
         &args.input_file,
@@ -406,6 +429,7 @@ fn run_gcc(
         .arg(asm_path)
         .arg("-o")
         .arg(output_path)
+        .arg("-lm")
         .status()
         .map_err(|e| {
             Box::new(LinkError(format!("falha ao invocar gcc: {e}"))) as Box<dyn ToReport>

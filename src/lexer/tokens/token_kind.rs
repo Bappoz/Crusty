@@ -21,6 +21,7 @@ pub enum TokenKind {
     Struct,
     Enum,
     Union,
+    Bool, // _Bool
 
     // Outras palavras reservadas de C
     Typedef,
@@ -97,7 +98,16 @@ pub enum TokenKind {
 
     // Literais
     IntLiteral(i64),
+    /// Inteiro cujo tipo não é o padrão: sufixo `U`/`L` ou hexadecimal/octal
+    /// que só cabe em um tipo sem sinal.
+    TypedIntLiteral {
+        value: i64,
+        unsigned: bool,
+        long: bool,
+    },
     FloatLiteral(f64),
+    /// Literal com sufixo `f`: precisão simples.
+    SingleLiteral(f64),
     StringLiteral(String),
     CharLiteral(char),
 

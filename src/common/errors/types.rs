@@ -99,6 +99,16 @@ pub enum LexicalErrorKind {
     UnterminatedLiteral(String),
     /// Dígito inválido 8 e 9 para Octal
     InvalidOctalDigit(char),
+    /// Literal inteiro que não cabe em 64 bits
+    IntegerTooLarge(String),
+    /// Diretiva de pré-processador que este compilador não implementa
+    UnsupportedDirective(String),
+    /// Macro de função chamada com o número errado de argumentos
+    MacroArity {
+        name: String,
+        expected: usize,
+        found: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -140,6 +150,28 @@ impl ToReport for LexicalError {
                 .with_span(self.span.clone())
                 .with_label(self.span.clone(), format!("'{}' nao e um digito octal valido", c))
                 .with_help("Numeros que comecam com '0' sao tratados como octais. Use apenas digitos de 0 a 7."),
+
+            LexicalErrorKind::IntegerTooLarge(text) => Report::new("integer literal too large")
+                .with_span(self.span.clone())
+                .with_label(self.span.clone(), format!("'{text}' nao cabe em 64 bits")),
+
+            LexicalErrorKind::UnsupportedDirective(name) => {
+                Report::new("unsupported preprocessor directive")
+                    .with_span(self.span.clone())
+                    .with_label(self.span.clone(), format!("'#{name}' nao e suportado"))
+                    .with_help("Sao aceitos #include de cabecalhos padrao, #define e #undef.")
+            }
+
+            LexicalErrorKind::MacroArity {
+                name,
+                expected,
+                found,
+            } => Report::new("wrong number of macro arguments")
+                .with_span(self.span.clone())
+                .with_label(
+                    self.span.clone(),
+                    format!("'{name}' espera {expected} argumento(s), recebeu {found}"),
+                ),
         }
     }
 }
@@ -170,7 +202,7 @@ impl ToReport for SyntaxError {
  *      - tipo imcompátivel
  *      - função inexistente
  *      - uso incorreto de simbolos
-*/
+ */
 
 #[derive(Debug)]
 pub enum SemanticErrorKind {
@@ -375,6 +407,8 @@ pub enum SemanticWarningKind {
     MayBeUninitialized(String),
     /// Função não-void sem `return` detectado no caminho de saída principal.
     MissingReturn(String),
+    /// Argumento do `printf` com tamanho diferente do que a conversão lê.
+    FormatMismatch { expected: String, found: String },
 }
 
 #[derive(Debug)]
@@ -414,6 +448,15 @@ impl ToReport for SemanticWarning {
                     ),
                 )
                 .with_help("adicione um 'return <expr>;' ao final da função"),
+            SemanticWarningKind::FormatMismatch { expected, found } => {
+                Report::new("printf format mismatch")
+                    .with_span(self.span.clone())
+                    .with_label(
+                        self.span.clone(),
+                        format!("a conversao le '{expected}', mas o argumento e '{found}'"),
+                    )
+                    .with_help("ajuste a conversao (por exemplo, %ld para long)")
+            }
         }
     }
 }

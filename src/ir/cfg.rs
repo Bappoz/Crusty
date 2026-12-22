@@ -35,6 +35,12 @@ impl Cfg {
     pub fn successors(&self, id: BlockId) -> &[BlockId] {
         &self.blocks[id.0 as usize].succs
     }
+
+    /// Volta à lista linear. Os blocos mantêm a ordem, então quem cai no bloco
+    /// seguinte sem desvio continua caindo no mesmo lugar.
+    pub fn into_instrs(self) -> Vec<TacInstr> {
+        self.blocks.into_iter().flat_map(|b| b.instrs).collect()
+    }
 }
 
 impl fmt::Display for Cfg {
@@ -57,7 +63,7 @@ impl fmt::Display for Cfg {
 }
 
 /// Indices in `instrs` that start a new basic block: the function start,
-/// label targets, and the instruction right after a Jump/CondJump.
+/// label targets, and the instruction right after a Jump/CondJump/Return.
 pub fn identify_leaders(instrs: &[TacInstr]) -> HashSet<usize> {
     let mut leaders = HashSet::new();
     if instrs.is_empty() {
@@ -68,7 +74,7 @@ pub fn identify_leaders(instrs: &[TacInstr]) -> HashSet<usize> {
 
     for (index, instr) in instrs.iter().enumerate() {
         match instr {
-            TacInstr::Jump { .. } | TacInstr::CondJump { .. } if index + 1 < instrs.len() => {
+            _ if instr.is_terminator() && index + 1 < instrs.len() => {
                 leaders.insert(index + 1);
             }
             TacInstr::Label(_) => {
@@ -168,15 +174,13 @@ pub fn build_cfg(func: &TacFunction) -> Cfg {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::ast::ast::Type;
-    use crate::ir::tac::{ConstValue, Operand, TempId};
+    use crate::ir::tac::{ConstValue, Operand, TempId, Ty};
 
     fn func(instrs: Vec<TacInstr>) -> TacFunction {
         TacFunction {
             name: "test".to_string(),
-            params: Vec::new(),
             instrs,
-            var_sizes: Default::default(),
+            ..Default::default()
         }
     }
 
@@ -186,12 +190,12 @@ mod tests {
             TacInstr::Copy {
                 dst: Operand::Temp(TempId(0)),
                 src: Operand::Const(ConstValue::Int(1)),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::Copy {
                 dst: Operand::Temp(TempId(1)),
                 src: Operand::Const(ConstValue::Int(2)),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::Return {
                 val: Some(Operand::Temp(TempId(1))),
@@ -221,14 +225,14 @@ mod tests {
             TacInstr::Copy {
                 dst: Operand::Temp(TempId(0)),
                 src: Operand::Const(ConstValue::Int(1)),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::Jump { label: merge_label },
             TacInstr::Label(else_label),
             TacInstr::Copy {
                 dst: Operand::Temp(TempId(0)),
                 src: Operand::Const(ConstValue::Int(2)),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::Label(merge_label),
             TacInstr::Return {
@@ -260,7 +264,7 @@ mod tests {
             TacInstr::Copy {
                 dst: Operand::Temp(TempId(0)),
                 src: Operand::Const(ConstValue::Int(1)),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::Jump { label: cond_label },
             TacInstr::Label(exit_label),

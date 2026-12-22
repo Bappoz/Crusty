@@ -55,7 +55,8 @@ impl PeepholePass {
                             let dst2 = p2[2];
 
                             // Se a origem do 1º for o destino do 2º e vice-versa
-                            if src1 == dst2 && dst1 == src2 {
+                            // `movq (%rax), %rax` muda o proprio endereco: o par nao se cancela.
+                            if src1 == dst2 && dst1 == src2 && !src1.contains(dst1) {
                                 optimized.push(l1.clone()); // Mantém só a primeira
                                 i += 2; // Pula a segunda
                                 changed = true;

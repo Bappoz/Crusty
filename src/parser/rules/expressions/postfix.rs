@@ -36,7 +36,7 @@ pub fn try_parse_postfix(parser: &mut Parser, lhs: Expr) -> Result<(Expr, bool),
         TokenKind::LeftBracket => {
             let start = lhs.span();
             parser.advance();
-            let index = parser.parse_expr(0)?;
+            let index = parser.parse_full_expr()?;
             let end = parser
                 .expect(&TokenKind::RightBracket, "']' ao fechar indexação")?
                 .clone();
