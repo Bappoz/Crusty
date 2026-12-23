@@ -12,9 +12,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crusty::codegen::last::emit_program;
-use crusty::common::ast::ast::Type;
 use crusty::common::ast::expr::BinOp;
-use crusty::ir::tac::{ConstValue, LabelId, Operand, TacFunction, TacInstr, TacProgram, TempId};
+use crusty::ir::tac::{
+    ConstValue, LabelId, Operand, TacFunction, TacInstr, TacProgram, TempId, Ty,
+};
 
 fn gcc_available() -> bool {
     Command::new("gcc")
@@ -38,25 +39,25 @@ fn build_soma_program() -> TacProgram {
     let soma = TacFunction {
         name: "soma".to_string(),
         params: vec!["a".to_string(), "b".to_string()],
+        param_tys: vec![Ty::I32; 2],
         instrs: vec![
             TacInstr::BinOp {
                 dst: TempId(0),
                 op: BinOp::Add,
                 lhs: Operand::Var("a".to_string()),
                 rhs: Operand::Var("b".to_string()),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::Return {
                 val: Some(Operand::Temp(TempId(0))),
-                ty: None,
+                ty: Some(Ty::I32),
             },
         ],
-        var_sizes: Default::default(),
+        ..Default::default()
     };
 
     let main = TacFunction {
         name: "main".to_string(),
-        params: Vec::new(),
         instrs: vec![
             TacInstr::Call {
                 dst: Some(TempId(0)),
@@ -65,13 +66,15 @@ fn build_soma_program() -> TacProgram {
                     Operand::Const(ConstValue::Int(2)),
                     Operand::Const(ConstValue::Int(3)),
                 ],
+                arg_tys: vec![Ty::I32; 2],
+                ret: Some(Ty::I32),
             },
             TacInstr::Return {
                 val: Some(Operand::Temp(TempId(0))),
-                ty: None,
+                ty: Some(Ty::I32),
             },
         ],
-        var_sizes: Default::default(),
+        ..Default::default()
     };
 
     TacProgram {
@@ -151,12 +154,11 @@ fn smoke_simple_return_const_runs() {
         globals: Vec::new(),
         functions: vec![TacFunction {
             name: "main".to_string(),
-            params: Vec::new(),
             instrs: vec![TacInstr::Return {
                 val: Some(Operand::Const(ConstValue::Int(42))),
-                ty: None,
+                ty: Some(Ty::I32),
             }],
-            var_sizes: Default::default(),
+            ..Default::default()
         }],
     };
 
@@ -190,74 +192,74 @@ fn smoke_call_with_more_than_six_args_runs() {
     let sum9 = TacFunction {
         name: "sum9".to_string(),
         params: (1..=9).map(|n| format!("a{n}")).collect(),
+        param_tys: vec![Ty::I32; 9],
         instrs: vec![
             TacInstr::BinOp {
                 dst: TempId(0),
                 op: BinOp::Add,
                 lhs: Operand::Var("a1".to_string()),
                 rhs: Operand::Var("a2".to_string()),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::BinOp {
                 dst: TempId(1),
                 op: BinOp::Add,
                 lhs: Operand::Temp(TempId(0)),
                 rhs: Operand::Var("a3".to_string()),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::BinOp {
                 dst: TempId(2),
                 op: BinOp::Add,
                 lhs: Operand::Temp(TempId(1)),
                 rhs: Operand::Var("a4".to_string()),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::BinOp {
                 dst: TempId(3),
                 op: BinOp::Add,
                 lhs: Operand::Temp(TempId(2)),
                 rhs: Operand::Var("a5".to_string()),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::BinOp {
                 dst: TempId(4),
                 op: BinOp::Add,
                 lhs: Operand::Temp(TempId(3)),
                 rhs: Operand::Var("a6".to_string()),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::BinOp {
                 dst: TempId(5),
                 op: BinOp::Add,
                 lhs: Operand::Temp(TempId(4)),
                 rhs: Operand::Var("a7".to_string()),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::BinOp {
                 dst: TempId(6),
                 op: BinOp::Add,
                 lhs: Operand::Temp(TempId(5)),
                 rhs: Operand::Var("a8".to_string()),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::BinOp {
                 dst: TempId(7),
                 op: BinOp::Add,
                 lhs: Operand::Temp(TempId(6)),
                 rhs: Operand::Var("a9".to_string()),
-                ty: Type::Int,
+                ty: Ty::I32,
             },
             TacInstr::Return {
                 val: Some(Operand::Temp(TempId(7))),
-                ty: None,
+                ty: Some(Ty::I32),
             },
         ],
-        var_sizes: Default::default(),
+        ..Default::default()
     };
 
     let main = TacFunction {
         name: "main".to_string(),
-        params: Vec::new(),
         instrs: vec![
             TacInstr::Call {
                 dst: Some(TempId(0)),
@@ -265,13 +267,15 @@ fn smoke_call_with_more_than_six_args_runs() {
                 args: (1..=9)
                     .map(|n| Operand::Const(ConstValue::Int(n)))
                     .collect(),
+                arg_tys: vec![Ty::I32; 9],
+                ret: Some(Ty::I32),
             },
             TacInstr::Return {
                 val: Some(Operand::Temp(TempId(0))),
-                ty: None,
+                ty: Some(Ty::I32),
             },
         ],
-        var_sizes: Default::default(),
+        ..Default::default()
     };
 
     let prog = TacProgram {
@@ -313,7 +317,6 @@ fn smoke_control_flow_if_else_runs() {
         globals: Vec::new(),
         functions: vec![TacFunction {
             name: "main".to_string(),
-            params: Vec::new(),
             instrs: vec![
                 TacInstr::CondJump {
                     cond: Operand::Const(ConstValue::Int(1)),
@@ -323,15 +326,15 @@ fn smoke_control_flow_if_else_runs() {
                 TacInstr::Label(LabelId(0)),
                 TacInstr::Return {
                     val: Some(Operand::Const(ConstValue::Int(10))),
-                    ty: None,
+                    ty: Some(Ty::I32),
                 },
                 TacInstr::Label(LabelId(1)),
                 TacInstr::Return {
                     val: Some(Operand::Const(ConstValue::Int(20))),
-                    ty: None,
+                    ty: Some(Ty::I32),
                 },
             ],
-            var_sizes: Default::default(),
+            ..Default::default()
         }],
     };
 

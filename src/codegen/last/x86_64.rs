@@ -1,1164 +1,1173 @@
-//! Selecao de instrucoes e emissao de assembly x86-64 (sintaxe AT&T / GAS).
+//! Seleção de instruções x86-64 (sintaxe AT&T, System V ABI) a partir da TAC.
 //!
-//! O backend traduz cada instrucao da TAC para uma ou mais instrucoes x86-64.
-//! A estrategia adotada e a geracao "naive" (sem alocacao de registradores):
-//! todo temp e variavel vive em um slot da stack, e usamos `%rax`/`%rcx` como
-//! scratch para computar cada operacao. Isso mantem a correcao enquanto o
-//! alocador (`codegen::reg_alloc`) nao esta integrado ao fluxo de TAC.
-//!
-//! Convencao de chamada: System V AMD64 ABI.
-//! - Argumentos inteiros: `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`
-//! - Retorno: `rax`
-//! - Stack alinhada em 16 bytes no ponto de `call`.
-//!
-//! A saida pode ser montada diretamente com `gcc -x assembler-with-cpp` ou
-//! `as`.
+//! Convenção interna: um valor de até 32 bits ocupa os 32 bits baixos do seu
+//! lugar, já estendido se for menor que isso, e os 32 altos são lixo. Só uma
+//! conversão explícita para 64 bits os preenche.
 
-use crate::codegen::last::abi;
-use crate::codegen::last::frame::{Frame, SlotKey};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+
+use crate::codegen::last::abi::{stack_arg_offset, ARG_REGISTERS, MAX_REG_ARGS};
+use crate::codegen::last::frame::{Frame, Location};
 use crate::codegen::last::peephole::PeepholePass;
-use crate::common::ast::ast::Type;
+use crate::codegen::reg_alloc::Register;
 use crate::common::ast::expr::{BinOp, UnOp};
 use crate::common::errors::types::CodegenError;
-use crate::ir::tac::{ConstValue, LabelId, Operand, TacFunction, TacInstr, TacProgram};
-use std::collections::HashMap;
+use crate::common::utils::char_utils::c_bytes;
+use crate::ir::eval::is_comparison;
+use crate::ir::tac::{
+    ConstValue, LabelId, Operand, StaticRef, TacFunction, TacGlobal, TacInstr, TacProgram, Ty,
+};
+use crate::ir::types::codegen_error;
 
-type EmitResult<T> = Result<T, CodegenError>;
+type EmitResult<T = ()> = Result<T, CodegenError>;
 
-/// Registrador escolhido para materializar o endereco de um `Operand::Deref`
-/// antes do deref propriamente dito. Caller-saved e nunca usado como `reg`
-/// pelos chamadores de `load_op`/`store_op` neste backend (que usam apenas
-/// `rax`/`rcx`/registradores de argumento), entao e seguro como scratch
-/// dedicado mesmo em derefs aninhados.
-const DEREF_SCRATCH_REG: &str = "r11";
+const MAX_FLOAT_ARGS: usize = 8;
+/// Até aqui, copiar ou zerar um bloco sai mais barato com `mov` do que com `rep`.
+const INLINE_BLOCK: i64 = 64;
 
-/// Acumulador de linhas de assembly com indentacao controlada.
-struct Emitter {
-    out: String,
+/// Emite o programa com todos os valores na pilha (`-O0`).
+pub fn emit_program(program: &TacProgram) -> EmitResult<String> {
+    emit(program, false)
 }
 
-#[derive(Default)]
-struct StringPool {
-    entries: Vec<(String, String)>,
-    labels: HashMap<String, String>,
-    double_entries: Vec<(String, f64)>,
-    double_labels: HashMap<String, String>,
+/// Emite o programa usando o alocador de registradores (`-O1` em diante).
+pub fn emit_program_with_registers(program: &TacProgram) -> EmitResult<String> {
+    emit(program, true)
 }
 
-impl StringPool {
-    fn collect(prog: &TacProgram) -> Self {
-        let mut pool = Self::default();
-        for global in &prog.globals {
-            if let Some(value) = &global.init {
-                pool.visit_operand(&Operand::Const(value.clone()));
-            }
-        }
-        for func in &prog.functions {
-            for instr in &func.instrs {
-                pool.visit_instr(instr);
-            }
-        }
-        pool
-    }
-
-    fn visit_instr(&mut self, instr: &TacInstr) {
-        match instr {
-            TacInstr::BinOp { lhs, rhs, .. } => {
-                self.visit_operand(lhs);
-                self.visit_operand(rhs);
-            }
-            TacInstr::UnOp { src, .. } => self.visit_operand(src),
-            TacInstr::Copy { dst, src, .. } => {
-                self.visit_operand(dst);
-                self.visit_operand(src);
-            }
-            TacInstr::CondJump { cond, .. } => self.visit_operand(cond),
-            TacInstr::Call { args, .. } => {
-                for arg in args {
-                    self.visit_operand(arg);
-                }
-            }
-            TacInstr::Return { val, .. } => {
-                if let Some(val) = val {
-                    self.visit_operand(val);
-                }
-            }
-            TacInstr::Jump { .. } | TacInstr::Label(_) => {}
-        }
-    }
-
-    fn visit_operand(&mut self, op: &Operand) {
-        match op {
-            Operand::Const(ConstValue::String(value)) => {
-                self.label_for(value);
-            }
-            Operand::Const(ConstValue::Double(value)) => {
-                self.label_for_double(*value);
-            }
-            Operand::Deref(inner) => self.visit_operand(inner),
-            _ => {}
-        }
-    }
-
-    fn label_for(&mut self, value: &str) -> String {
-        if let Some(label) = self.labels.get(value) {
-            return label.clone();
-        }
-
-        let label = format!(".LC{}", self.entries.len());
-        self.entries.push((label.clone(), value.to_string()));
-        self.labels.insert(value.to_string(), label.clone());
-        label
-    }
-
-    fn label_for_double(&mut self, value: f64) -> String {
-        let key = value.to_string();
-        if let Some(label) = self.double_labels.get(&key) {
-            return label.clone();
-        }
-
-        let label = format!(".LC_DBL{}", self.double_entries.len());
-        self.double_entries.push((label.clone(), value));
-        self.double_labels.insert(key, label.clone());
-        label
-    }
-}
-
-impl Emitter {
-    fn new() -> Self {
-        Self { out: String::new() }
-    }
-
-    /// Instrucao: indentada em 4 espacos.
-    fn insn(&mut self, text: &str) {
-        self.out.push_str("    ");
-        self.out.push_str(text);
-        self.out.push('\n');
-    }
-
-    /// Diretiva/rotulo: sem indentacao (ex.: `.text`, `main:`).
-    fn raw(&mut self, text: &str) {
-        self.out.push_str(text);
-        self.out.push('\n');
-    }
-
-    fn comment(&mut self, text: &str) {
-        self.out.push_str("    # ");
-        self.out.push_str(text);
-        self.out.push('\n');
-    }
-
-    fn blank(&mut self) {
-        self.out.push('\n');
-    }
-
-    fn append_str(&mut self, text: &str) {
-        self.out.push_str(text);
-    }
-
-    fn into_string(self) -> String {
-        self.out
-    }
-}
-
-/// Emite o assembly de um programa TAC completo, prefixando a diretiva de
-/// secao `.text`.
-pub fn emit_program(prog: &TacProgram) -> EmitResult<String> {
-    let strings = StringPool::collect(prog);
-    let mut em = Emitter::new();
-
-    if !strings.entries.is_empty() || !strings.double_entries.is_empty() {
-        em.raw(".section .rodata");
-
-        for (label, value) in &strings.entries {
-            em.raw(&format!("{label}:"));
-            em.raw(&format!("    .asciz {}", escape_asm_string(value)));
-        }
-
-        for (label, value) in &strings.double_entries {
-            em.raw(&format!("{label}:"));
-            em.raw(&format!("   .double {value}"));
-        }
-        em.blank();
-    }
-    emit_globals(&mut em, prog, &strings)?;
-    em.raw(".text");
-    for func in &prog.functions {
-        em.blank();
-        em.append_str(&emit_function(func, &strings)?);
-    }
-    // Marca a stack como nao-executavel em formatos ELF. Essa secao nao
-    // existe no COFF usado pelo MinGW e tornaria o assembly invalido la.
-    em.blank();
-    #[cfg(not(target_os = "windows"))]
-    em.raw(".section .note.GNU-stack,\"\",@progbits");
-    Ok(em.into_string())
-}
-
-fn emit_globals(em: &mut Emitter, prog: &TacProgram, strings: &StringPool) -> EmitResult<()> {
-    let initialized: Vec<_> = prog.globals.iter().filter(|g| g.init.is_some()).collect();
-    if !initialized.is_empty() {
-        em.raw(".data");
-        for global in initialized {
-            em.raw(".balign 8");
-            em.raw(&format!(".globl {}", global.name));
-            em.raw(&format!("{}:", global.name));
-            match global.init.as_ref().expect("filtrado acima") {
-                ConstValue::Int(value) => em.raw(&format!("    .quad {value}")),
-                ConstValue::Char(value) => em.raw(&format!("    .quad {}", *value as i64)),
-                ConstValue::Double(value) => em.raw(&format!("    .quad {}", value.to_bits())),
-                ConstValue::String(value) => {
-                    let label = strings
-                        .labels
-                        .get(value)
-                        .expect("string global deve ter sido coletada");
-                    em.raw(&format!("    .quad {label}"));
-                }
-            }
-            if global.size > 8 {
-                em.raw(&format!("    .zero {}", global.size - 8));
-            }
-        }
-        em.blank();
-    }
-
-    let zeroed: Vec<_> = prog.globals.iter().filter(|g| g.init.is_none()).collect();
-    if !zeroed.is_empty() {
-        em.raw(".bss");
-        for global in zeroed {
-            em.raw(".balign 8");
-            em.raw(&format!(".globl {}", global.name));
-            em.raw(&format!("{}:", global.name));
-            em.raw(&format!("    .zero {}", global.size));
-        }
-        em.blank();
-    }
-    Ok(())
-}
-
-/// Emite o assembly de uma unica funcao: directiva `.globl`, rotulo,
-/// prologue, corpo e epilogue.
-fn emit_function(func: &TacFunction, strings: &StringPool) -> EmitResult<String> {
-    let mut em = Emitter::new();
-    em.comment(&format!("function {}", func.name));
-    em.raw(&format!(".globl {}", func.name));
-    em.raw(&format!("{}:", func.name));
-
-    let frame = build_frame(func);
-
-    // Prologue
-    em.insn("pushq %rbp");
-    em.insn("movq %rsp, %rbp");
-    let frame_size = frame.frame_size();
-    if frame_size > 0 {
-        em.insn(&format!("subq ${frame_size}, %rsp"));
-    }
-
-    // Spill dos argumentos recebidos em registrador para seus slots locais.
-    for (index, name) in func.params.iter().enumerate() {
-        if let Some(reg) = abi::arg_register(index) {
-            let offset = frame
-                .offset_of(&SlotKey::Var(name.clone()))
-                .expect("slot do parametro deve estar alocado");
-            em.insn(&format!("movq %{reg}, {offset}(%rbp)"));
-        }
-    }
-
-    // Corpo
-    let epilogue_label = format!(".L_{}_epilogue", func.name);
-    for instr in &func.instrs {
-        emit_instr(&mut em, instr, &frame, &func.name, &epilogue_label, strings)?;
-    }
-
-    // Epilogue (alvo de todos os `return`). Caso a funcao nao tenha `return`
-    // explicito, a queda natural chega aqui e retorna o que estiver em %rax.
-    em.raw(&format!("{epilogue_label}:"));
-    em.insn("movq %rbp, %rsp");
-    em.insn("popq %rbp");
-    em.insn("ret");
-
-    // Aplica a otimizacao peephole sobre o assembly gerado, linha a linha,
-    // ate atingir ponto fixo.
-    let raw_asm = em.into_string();
-    let mut instrs: Vec<String> = raw_asm.lines().map(|s| s.to_string()).collect();
-    let peephole = PeepholePass::new();
-    peephole.run(&mut instrs);
-
-    Ok(instrs.join("\n"))
-}
-
-/// Constroi o stack frame pre-escaneando todas as instrucoes para alocar um
-/// slot para cada temp/variavel e mapear os parametros para suas posicoes.
-///
-/// Variaveis listadas em `func.var_sizes` (hoje, structs locais) recebem um
-/// bloco contiguo do tamanho indicado em vez do slot escalar padrao de 8
-/// bytes; demais variaveis e temporarios usam sempre 8 bytes.
-fn build_frame(func: &TacFunction) -> Frame {
-    let mut frame = Frame::new();
-
-    let size_of = |name: &str| func.var_sizes.get(name).copied().unwrap_or(8);
-
-    for (index, name) in func.params.iter().enumerate() {
-        let key = SlotKey::Var(name.clone());
-        match abi::arg_register(index) {
-            Some(_) => {
-                frame.allocate_local_sized(key, size_of(name));
-            }
-            None => {
-                // Argumento passado via stack do chamador: ja esta disponivel
-                // em offset positivo a partir de %rbp.
-                frame.set_offset(key, abi::stack_arg_offset(index));
-            }
-        }
-    }
-
-    for instr in &func.instrs {
-        for key in slot_keys_of(instr) {
-            // Nao realoca stack-args (offsets positivos) que ja foram mapeados.
-            if frame.offset_of(&key).is_some() {
-                continue;
-            }
-            let size = match &key {
-                SlotKey::Var(name) => size_of(name),
-                SlotKey::Temp(_) => 8,
-            };
-            frame.allocate_local_sized(key, size);
-        }
-    }
-
-    frame
-}
-
-/// Coleta todas as chaves de slot referenciadas por uma instrucao (dst,
-/// fontes e operandos de leitura).
-fn slot_keys_of(instr: &TacInstr) -> Vec<SlotKey> {
-    let mut keys = Vec::new();
-
-    let consider = |keys: &mut Vec<SlotKey>, op: &Operand| {
-        if let Some(key) = SlotKey::from_operand(op) {
-            keys.push(key);
-        }
+fn emit(program: &TacProgram, registers: bool) -> EmitResult<String> {
+    let mut module = Module {
+        defined: program.functions.iter().map(|f| f.name.as_str()).collect(),
+        strings: Interned::default(),
+        floats: Interned::default(),
     };
 
-    match instr {
-        TacInstr::BinOp { dst, lhs, rhs, .. } => {
-            keys.push(SlotKey::Temp(dst.0));
-            consider(&mut keys, lhs);
-            consider(&mut keys, rhs);
+    let mut text = String::from("    .text\n");
+    for func in &program.functions {
+        let mut emitter = FunctionEmitter {
+            module: &mut module,
+            func,
+            frame: Frame::build(func, registers),
+            lines: Vec::new(),
+        };
+        emitter.function()?;
+        let mut lines = emitter.lines;
+        PeepholePass::new().run(&mut lines);
+        text.push('\n');
+        for line in lines {
+            text.push_str(&line);
+            text.push('\n');
         }
-        TacInstr::UnOp { dst, src, .. } => {
-            keys.push(SlotKey::Temp(dst.0));
-            consider(&mut keys, src);
-        }
-        TacInstr::Copy { dst, src, .. } => {
-            consider(&mut keys, dst);
-            consider(&mut keys, src);
-        }
-        TacInstr::CondJump { cond, .. } => consider(&mut keys, cond),
-        TacInstr::Call { dst, args, .. } => {
-            if let Some(dst) = dst {
-                keys.push(SlotKey::Temp(dst.0));
-            }
-            for arg in args {
-                consider(&mut keys, arg);
-            }
-        }
-        TacInstr::Return { val, .. } => {
-            if let Some(val) = val {
-                consider(&mut keys, val);
-            }
-        }
-        TacInstr::Jump { .. } | TacInstr::Label(_) => {}
     }
 
-    keys
+    let mut data = String::new();
+    for global in &program.globals {
+        emit_global(&mut data, global, &mut module);
+    }
+
+    let mut out = text;
+    if !data.is_empty() {
+        let _ = write!(out, "\n    .data\n{data}");
+    }
+    if !module.strings.order.is_empty() || !module.floats.order.is_empty() {
+        out.push_str("\n    .section .rodata\n");
+        for (id, bits) in module.floats.order.iter().enumerate() {
+            let _ = writeln!(out, "    .align 16\n.LF{id}:\n    .quad {bits:#x}, 0");
+        }
+        for (id, string) in module.strings.order.iter().enumerate() {
+            let _ = writeln!(out, ".LS{id}:\n    .string \"{}\"", escape(string));
+        }
+    }
+    out.push_str("\n    .section .note.GNU-stack,\"\",@progbits\n");
+    Ok(out)
 }
 
-fn emit_instr(
-    em: &mut Emitter,
-    instr: &TacInstr,
-    frame: &Frame,
-    func_name: &str,
-    epilogue_label: &str,
-    strings: &StringPool,
-) -> EmitResult<()> {
-    match instr {
-        TacInstr::Label(label) => {
-            em.raw(&format!("{}:", local_label(func_name, label)));
-            Ok(())
-        }
-        TacInstr::Jump { label } => {
-            em.insn(&format!("jmp {}", local_label(func_name, label)));
-            Ok(())
-        }
-        TacInstr::CondJump {
-            cond,
-            then_label,
-            else_label,
-        } => {
-            load_op(em, frame, cond, "rax", strings, &Type::Int)?;
-            em.insn("testq %rax, %rax");
-            em.insn(&format!("jne {}", local_label(func_name, then_label)));
-            em.insn(&format!("jmp {}", local_label(func_name, else_label)));
-            Ok(())
-        }
-        TacInstr::Copy { dst, src, ty } => {
-            let reg = if matches!(ty, Type::Double) {
-                "xmm0"
-            } else {
-                "rax"
+fn emit_global(out: &mut String, global: &TacGlobal, module: &mut Module) {
+    // Um `static` local tem ponto no nome e não é visível de fora.
+    if !global.name.contains('.') {
+        let _ = writeln!(out, "    .globl {}", global.name);
+    }
+    let _ = writeln!(out, "    .align {}\n{}:", global.align.max(1), global.name);
+    if global.data.is_empty() {
+        let _ = writeln!(out, "    .zero {}", global.size.max(1));
+        return;
+    }
+    let mut at = 0;
+    while at < global.data.len() {
+        if let Some((_, target)) = global.refs.iter().find(|(offset, _)| *offset == at) {
+            let (symbol, offset) = match target {
+                StaticRef::Global(name, offset) => (name.clone(), offset),
+                StaticRef::String(text, offset) => {
+                    (format!(".LS{}", module.strings.id(text.clone())), offset)
+                }
             };
-            load_op(em, frame, src, reg, strings, ty)?;
-            store_op(em, frame, dst, reg, strings, ty)?;
-            Ok(())
+            let _ = writeln!(out, "    .quad {symbol}+{offset}");
+            at += 8;
+            continue;
         }
-        TacInstr::BinOp {
-            dst,
-            op,
-            lhs,
-            rhs,
-            ty,
-        } => emit_binop(em, op, lhs, rhs, *dst, frame, strings, ty),
-        TacInstr::UnOp { dst, op, src, ty } => emit_unop(em, op, src, *dst, frame, strings, ty),
-        TacInstr::Call { dst, fn_name, args } => emit_call(em, fn_name, args, *dst, frame, strings),
-        TacInstr::Return { val, ty } => {
-            if let Some(val) = val {
-                // 1. Resolve o tipo (se for None, assume Int)
-                let resolved_ty = ty.as_ref().unwrap_or(&Type::Int);
-                // 2. Escolhe o registrador de retorno correto
-                let reg = if matches!(resolved_ty, Type::Double) {
-                    "xmm0"
-                } else {
-                    "rax"
-                };
-                // 3. Carrega o valor para o registrador
-                load_op(em, frame, val, reg, strings, resolved_ty)?;
-            }
-            em.insn(&format!("jmp {epilogue_label}"));
-            Ok(())
-        }
+        let limit = global.refs.iter().map(|(offset, _)| *offset);
+        let limit = limit.filter(|offset| *offset > at).min();
+        let end = (at + 16).min(limit.unwrap_or(global.data.len()));
+        let bytes: Vec<String> = global.data[at..end.min(global.data.len())]
+            .iter()
+            .map(u8::to_string)
+            .collect();
+        let _ = writeln!(out, "    .byte {}", bytes.join(","));
+        at = end;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_binop(
-    em: &mut Emitter,
-    op: &BinOp,
-    lhs: &Operand,
-    rhs: &Operand,
-    dst: crate::ir::tac::TempId,
-    frame: &Frame,
-    strings: &StringPool,
-    ty: &Type,
-) -> EmitResult<()> {
-    if matches!(op, BinOp::And | BinOp::Or) {
-        emit_logical(em, matches!(op, BinOp::Or), lhs, rhs, dst, frame, strings)?;
-        return Ok(());
-    }
-
-    if matches!(ty, Type::Double) {
-        load_op(em, frame, lhs, "xmm0", strings, ty)?;
-        load_op(em, frame, rhs, "xmm1", strings, ty)?;
-
-        match op {
-            BinOp::Add => em.insn("addsd %xmm1, %xmm0"),
-            BinOp::Sub => em.insn("subsd %xmm1, %xmm0"),
-            BinOp::Mul => em.insn("mulsd %xmm1, %xmm0"),
-            BinOp::Div => em.insn("divsd %xmm1, %xmm0"),
-            BinOp::Less => emit_comparison_double(em, "setb"),
-            BinOp::Greater => emit_comparison_double(em, "seta"),
-            BinOp::Leq => emit_comparison_double(em, "setbe"),
-            BinOp::Geq => emit_comparison_double(em, "setae"),
-            BinOp::Eq => emit_comparison_double(em, "sete"),
-            BinOp::Neq => emit_comparison_double(em, "setne"),
+fn escape(text: &str) -> String {
+    let mut out = String::new();
+    for byte in c_bytes(text) {
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b' '..=b'~' => out.push(byte as char),
             _ => {
-                return Err(codegen_error(
-                    "Operacao double nao suportada",
-                    Some("binop"),
-                ))
+                let _ = write!(out, "\\{byte:03o}");
             }
         }
-
-        let is_relational = matches!(
-            op,
-            BinOp::Less | BinOp::Greater | BinOp::Leq | BinOp::Geq | BinOp::Eq | BinOp::Neq
-        );
-        if is_relational {
-            store_op(em, frame, &Operand::Temp(dst), "rax", strings, &Type::Int)?;
-        } else {
-            store_op(em, frame, &Operand::Temp(dst), "xmm0", strings, ty)?;
-        }
-
-        return Ok(());
     }
-
-    load_op(em, frame, lhs, "rax", strings, ty)?;
-    load_op(em, frame, rhs, "rcx", strings, ty)?;
-
-    match op {
-        BinOp::Add => em.insn("addq %rcx, %rax"),
-        BinOp::Sub => em.insn("subq %rcx, %rax"),
-        BinOp::Mul => em.insn("imulq %rcx, %rax"),
-        BinOp::Div => {
-            em.insn("cqto");
-            em.insn("idivq %rcx");
-        }
-        BinOp::Mod => {
-            em.insn("cqto");
-            em.insn("idivq %rcx");
-            em.insn("movq %rdx, %rax");
-        }
-        BinOp::BitAnd => em.insn("andq %rcx, %rax"),
-        BinOp::BitOr => em.insn("orq %rcx, %rax"),
-        BinOp::BitXor => em.insn("xorq %rcx, %rax"),
-        BinOp::Shl => em.insn("shlq %cl, %rax"),
-        BinOp::Shr => em.insn("sarq %cl, %rax"),
-        BinOp::Less => emit_comparison(em, "setl"),
-        BinOp::Greater => emit_comparison(em, "setg"),
-        BinOp::Leq => emit_comparison(em, "setle"),
-        BinOp::Geq => emit_comparison(em, "setge"),
-        BinOp::Eq => emit_comparison(em, "sete"),
-        BinOp::Neq => emit_comparison(em, "setne"),
-        BinOp::And | BinOp::Or => unreachable!(),
-    }
-
-    store_op(em, frame, &Operand::Temp(dst), "rax", strings, ty)?;
-    Ok(())
-}
-
-fn emit_comparison(em: &mut Emitter, setcc: &str) {
-    em.insn("cmpq %rcx, %rax");
-    em.insn(&format!("{setcc} %al"));
-    em.insn("movzbq %al, %rax");
-}
-
-fn emit_comparison_double(em: &mut Emitter, setcc: &str) {
-    em.insn("ucomisd %xmm1, %xmm0");
-    em.insn(&format!("{setcc} %al"));
-    em.insn("movzbq %al, %rax");
-}
-
-fn emit_logical(
-    em: &mut Emitter,
-    is_or: bool,
-    lhs: &Operand,
-    rhs: &Operand,
-    dst: crate::ir::tac::TempId,
-    frame: &Frame,
-    strings: &StringPool,
-) -> EmitResult<()> {
-    let ty = &Type::Int;
-    // Normaliza lhs para 0/1 em %rdx.
-    load_op(em, frame, lhs, "rax", strings, ty)?;
-    em.insn("testq %rax, %rax");
-    em.insn("setne %al");
-    em.insn("movzbq %al, %rax");
-    em.insn("movq %rax, %rdx");
-
-    // Normaliza rhs para 0/1 em %rax.
-    load_op(em, frame, rhs, "rax", strings, ty)?;
-    em.insn("testq %rax, %rax");
-    em.insn("setne %al");
-    em.insn("movzbq %al, %rax");
-
-    if is_or {
-        em.insn("orq %rdx, %rax");
-    } else {
-        em.insn("andq %rdx, %rax");
-    }
-
-    store_op(em, frame, &Operand::Temp(dst), "rax", strings, ty)?;
-    Ok(())
-}
-
-fn emit_unop(
-    em: &mut Emitter,
-    op: &UnOp,
-    src: &Operand,
-    dst: crate::ir::tac::TempId,
-    frame: &Frame,
-    strings: &StringPool,
-    ty: &Type,
-) -> EmitResult<()> {
-    // `&x` precisa do *endereco* do slot de `src`, nao do seu valor: nao
-    // passa por `load_op` (que faria `movq slot(%rbp), %reg`, carregando o
-    // conteudo em vez do endereco).
-    if matches!(op, UnOp::AddrOf) {
-        if let Operand::Global(name) = src {
-            em.insn(&format!("leaq {name}(%rip), %rax"));
-            store_op(em, frame, &Operand::Temp(dst), "rax", strings, &Type::Int)?;
-            return Ok(());
-        }
-        let key = SlotKey::from_operand(src).ok_or_else(|| {
-            codegen_error(
-                "endereco-de (&) requer uma variavel ou temporario com slot",
-                Some("unop"),
-            )
-        })?;
-        let offset = frame
-            .offset_of(&key)
-            .expect("operando de & deve ter slot alocado no frame");
-        em.insn(&format!("leaq {offset}(%rbp), %rax"));
-        store_op(em, frame, &Operand::Temp(dst), "rax", strings, &Type::Int)?;
-        return Ok(());
-    }
-    if matches!(ty, Type::Double) {
-        return Err(codegen_error(
-            "Operacoes unarias ainda nao suportadas para double",
-            Some("unop"),
-        ));
-    }
-
-    load_op(em, frame, src, "rax", strings, ty)?;
-    match op {
-        UnOp::Neg => em.insn("negq %rax"),
-        UnOp::BitNot => em.insn("notq %rax"),
-        UnOp::Not => {
-            em.insn("testq %rax, %rax");
-            em.insn("sete %al");
-            em.insn("movzbq %al, %rax");
-        }
-        UnOp::Deref => {
-            em.insn("movq (%rax), %rax");
-        }
-        UnOp::AddrOf => unreachable!("tratado antes do load_op acima"),
-    }
-    store_op(em, frame, &Operand::Temp(dst), "rax", strings, ty)?;
-    Ok(())
-}
-
-fn emit_call(
-    em: &mut Emitter,
-    fn_name: &str,
-    args: &[Operand],
-    dst: Option<crate::ir::tac::TempId>,
-    frame: &Frame,
-    strings: &StringPool,
-) -> EmitResult<()> {
-    // Argumentos alem de `MAX_REG_ARGS` vao para a stack do chamador, na
-    // ordem inversa (o primeiro arg de stack fica no topo, mais proximo do
-    // endereco de retorno), espelhando `abi::stack_arg_offset`.
-    let stack_arg_count = args.len().saturating_sub(abi::MAX_REG_ARGS);
-    // Mantem a stack 16-alinhada no `call`: cada push usa 8 bytes, entao uma
-    // quantidade impar de argumentos de stack precisa de 8 bytes de padding.
-    let padding = if stack_arg_count % 2 == 1 { 8 } else { 0 };
-    if padding > 0 {
-        em.insn(&format!("subq ${padding}, %rsp"));
-    }
-    let stack_args = &args[args.len().min(abi::MAX_REG_ARGS)..];
-    for arg in stack_args.iter().rev() {
-        load_op(em, frame, arg, "rax", strings, &Type::Int)?;
-        em.insn("pushq %rax");
-    }
-
-    for (index, arg) in args.iter().take(abi::MAX_REG_ARGS).enumerate() {
-        let reg = abi::arg_register(index).expect("index < MAX_REG_ARGS sempre tem registrador");
-        load_op(em, frame, arg, "rax", strings, &Type::Int)?;
-        em.insn(&format!("movq %rax, %{reg}"));
-    }
-
-    em.insn(&format!("call {fn_name}"));
-
-    let cleanup = (stack_arg_count as i64) * 8 + padding;
-    if cleanup > 0 {
-        em.insn(&format!("addq ${cleanup}, %rsp"));
-    }
-
-    if let Some(dst) = dst {
-        store_op(em, frame, &Operand::Temp(dst), "rax", strings, &Type::Int)?;
-    }
-    Ok(())
-}
-
-/// Carrega `op` para o registrador nomeado (ex.: "rax", "rcx").
-fn load_op(
-    em: &mut Emitter,
-    frame: &Frame,
-    op: &Operand,
-    reg: &str,
-    strings: &StringPool,
-    ty: &Type,
-) -> EmitResult<()> {
-    let mov_insn = if matches!(ty, Type::Double) {
-        "movsd"
-    } else {
-        "movq"
-    };
-    match op {
-        Operand::Const(ConstValue::String(value)) => {
-            let label = strings
-                .labels
-                .get(value)
-                .expect("string literal deve ter sido coletada");
-            em.insn(&format!("leaq {label}(%rip), %{reg}"));
-            Ok(())
-        }
-        Operand::Const(ConstValue::Double(_)) if !matches!(ty, Type::Double) => Err(codegen_error(
-            "literal double usado em contexto nao-double (apenas double e' suportado neste backend; float ainda nao)",
-            Some("load"),
-        )),
-        Operand::Const(ConstValue::Double(value)) => {
-            let label = strings
-                .double_labels
-                .get(&value.to_string())
-                .expect("double literal deve ter sido coletado");
-
-            em.insn(&format!("movsd {label}(%rip), %{reg}"));
-            Ok(())
-        }
-        Operand::Const(value) => {
-            em.insn(&format!("movq ${}, %{reg}", const_immediate(value)?));
-            Ok(())
-        }
-        Operand::Temp(temp) => {
-            let offset = frame
-                .offset_of(&SlotKey::Temp(temp.0))
-                .expect("temp sem slot alocado");
-            em.insn(&format!("{mov_insn} {offset}(%rbp), %{reg}"));
-            Ok(())
-        }
-        Operand::Var(name) => {
-            let offset = frame
-                .offset_of(&SlotKey::Var(name.clone()))
-                .expect("var sem slot alocado");
-            em.insn(&format!("{mov_insn} {offset}(%rbp), %{reg}"));
-            Ok(())
-        }
-        Operand::Global(name) => {
-            em.insn(&format!("{mov_insn} {name}(%rip), %{reg}"));
-            Ok(())
-        }
-        Operand::Deref(inner) => {
-            // `%r11` e scratch/caller-saved e nao e usado como `reg` por
-            // nenhum chamador de `load_op`/`store_op` neste backend, entao e
-            // seguro usa-lo aqui para materializar o ponteiro antes do deref.
-            // O proprio ponteiro e sempre um endereco de 8 bytes, independente
-            // do tipo do valor apontado.
-            load_op(em, frame, inner, DEREF_SCRATCH_REG, strings, &Type::Int)?;
-            em.insn(&format!("{mov_insn} (%{DEREF_SCRATCH_REG}), %{reg}"));
-            Ok(())
-        }
-    }
-}
-
-/// Armazena o registrador nomeado em `op` (que deve ser temp, var ou deref).
-fn store_op(
-    em: &mut Emitter,
-    frame: &Frame,
-    op: &Operand,
-    reg: &str,
-    strings: &StringPool,
-    ty: &Type,
-) -> EmitResult<()> {
-    let mov_insn = if matches!(ty, Type::Double) {
-        "movsd"
-    } else {
-        "movq"
-    };
-    if let Operand::Deref(inner) = op {
-        load_op(em, frame, inner, DEREF_SCRATCH_REG, strings, &Type::Int)?;
-        em.insn(&format!("{mov_insn} %{reg}, (%{DEREF_SCRATCH_REG})"));
-        return Ok(());
-    }
-
-    if let Operand::Global(name) = op {
-        em.insn(&format!("{mov_insn} %{reg}, {name}(%rip)"));
-        return Ok(());
-    }
-
-    let offset = match op {
-        Operand::Temp(temp) => frame
-            .offset_of(&SlotKey::Temp(temp.0))
-            .expect("temp sem slot alocado"),
-        Operand::Var(name) => frame
-            .offset_of(&SlotKey::Var(name.clone()))
-            .expect("var sem slot alocado"),
-        Operand::Global(_) => unreachable!("tratado antes do match acima"),
-        Operand::Const(_) => {
-            return Err(codegen_error(
-                "nao e possivel armazenar em uma constante",
-                Some("store"),
-            ))
-        }
-        Operand::Deref(_) => unreachable!("tratado antes do match acima"),
-    };
-    em.insn(&format!("{mov_insn} %{reg}, {offset}(%rbp)"));
-    Ok(())
-}
-
-fn const_immediate(value: &ConstValue) -> EmitResult<String> {
-    match value {
-        ConstValue::Int(v) => Ok(v.to_string()),
-        ConstValue::Char(c) => Ok((*c as i64).to_string()),
-        ConstValue::Double(_) => Err(codegen_error(
-            "codegen de double nao suportado neste backend",
-            Some("const"),
-        )),
-        ConstValue::String(_) => unreachable!("string literals are emitted through rodata"),
-    }
-}
-
-fn codegen_error(message: &str, instruction: Option<&str>) -> CodegenError {
-    CodegenError {
-        message: message.to_string(),
-        instruction: instruction.map(str::to_string),
-    }
-}
-
-fn escape_asm_string(value: &str) -> String {
-    let mut out = String::from("\"");
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
-            c if c.is_ascii_graphic() || c == ' ' => out.push(c),
-            c => out.push_str(&format!("\\x{:02x}", c as u32)),
-        }
-    }
-    out.push('"');
     out
 }
 
-fn local_label(func_name: &str, label: &LabelId) -> String {
-    format!(".L_{func_name}_L{}", label.0)
+/// Constantes compartilhadas por todas as funções, numeradas na ordem de uso.
+struct Interned<T> {
+    ids: HashMap<T, usize>,
+    order: Vec<T>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ir::tac::{ConstValue, Operand, TacFunction, TacInstr, TempId};
+impl<T> Default for Interned<T> {
+    fn default() -> Self {
+        Interned {
+            ids: HashMap::new(),
+            order: Vec::new(),
+        }
+    }
+}
 
-    fn func(name: &str, params: Vec<&str>, instrs: Vec<TacInstr>) -> TacFunction {
-        TacFunction {
-            name: name.to_string(),
-            params: params.into_iter().map(String::from).collect(),
-            instrs,
-            var_sizes: Default::default(),
+impl<T: Clone + Eq + std::hash::Hash> Interned<T> {
+    fn id(&mut self, value: T) -> usize {
+        if let Some(id) = self.ids.get(&value) {
+            return *id;
+        }
+        let id = self.order.len();
+        self.ids.insert(value.clone(), id);
+        self.order.push(value);
+        id
+    }
+}
+
+struct Module<'a> {
+    defined: HashSet<&'a str>,
+    strings: Interned<String>,
+    floats: Interned<u64>,
+}
+
+struct FunctionEmitter<'a, 'm> {
+    module: &'m mut Module<'a>,
+    func: &'a TacFunction,
+    frame: Frame,
+    lines: Vec<String>,
+}
+
+fn suffix(size: i64) -> char {
+    match size {
+        1 => 'b',
+        2 => 'w',
+        4 => 'l',
+        _ => 'q',
+    }
+}
+
+/// `movsd`, `addss`...: sufixo das instruções de ponto flutuante.
+fn float_suffix(ty: Ty) -> &'static str {
+    if ty == Ty::F32 {
+        "ss"
+    } else {
+        "sd"
+    }
+}
+
+/// Condição do `jcc`/`setcc` para uma comparação de inteiros.
+fn condition(op: &BinOp, signed: bool) -> &'static str {
+    match (op, signed) {
+        (BinOp::Eq, _) => "e",
+        (BinOp::Neq, _) => "ne",
+        (BinOp::Less, true) => "l",
+        (BinOp::Less, false) => "b",
+        (BinOp::Greater, true) => "g",
+        (BinOp::Greater, false) => "a",
+        (BinOp::Leq, true) => "le",
+        (BinOp::Leq, false) => "be",
+        (_, true) => "ge",
+        (_, false) => "ae",
+    }
+}
+
+fn negate(condition: &str) -> &'static str {
+    match condition {
+        "e" => "ne",
+        "ne" => "e",
+        "l" => "ge",
+        "ge" => "l",
+        "g" => "le",
+        "le" => "g",
+        "b" => "ae",
+        "ae" => "b",
+        "a" => "be",
+        _ => "a",
+    }
+}
+
+impl FunctionEmitter<'_, '_> {
+    fn line(&mut self, text: impl AsRef<str>) {
+        self.lines.push(format!("    {}", text.as_ref()));
+    }
+
+    fn label(&self, label: LabelId) -> String {
+        format!(".L_{}_{label}", self.func.name)
+    }
+
+    // ── Operandos ───────────────────────────────────────────────────────────
+
+    /// Texto de um inteiro que pode ser usado direto como fonte: registrador,
+    /// memória do frame ou imediato de 32 bits.
+    fn int_source(&self, operand: &Operand, size: i64) -> Option<String> {
+        match operand {
+            Operand::Const(ConstValue::Int(value)) => {
+                let value = if size == 4 {
+                    *value as i32 as i64
+                } else {
+                    *value
+                };
+                i32::try_from(value).ok().map(|value| format!("${value}"))
+            }
+            Operand::Temp(_) | Operand::Var(_) => match self.frame.location(operand)? {
+                Location::Int(register) => Some(register.name(size).to_string()),
+                Location::Stack(offset) => Some(format!("{offset}(%rbp)")),
+                Location::Float(_) => None,
+            },
+            _ => None,
         }
     }
 
-    fn asm_simple_return_const() -> TacFunction {
-        func(
-            "main",
-            Vec::new(),
-            vec![TacInstr::Return {
-                val: Some(Operand::Const(ConstValue::Int(42))),
-                ty: None,
-            }],
-        )
+    fn int_register(&self, operand: &Operand) -> Option<Register> {
+        match self.frame.location(operand) {
+            Some(Location::Int(register)) => Some(register),
+            _ => None,
+        }
     }
 
-    #[test]
-    fn emit_function_prologue_pushes_rbp_and_sets_frame() {
-        let out = emit_function(&asm_simple_return_const(), &StringPool::default()).unwrap();
-
-        assert!(out.contains("pushq %rbp"));
-        assert!(out.contains("movq %rsp, %rbp"));
-        assert!(out.contains("ret"));
+    /// Endereço de um objeto com nome, no formato de operando de memória.
+    fn named_address(&mut self, operand: &Operand) -> EmitResult<Option<String>> {
+        Ok(match operand {
+            Operand::Addr(name) => {
+                let offset = self.frame.slot(name).ok_or_else(|| {
+                    codegen_error(format!("variavel '{name}' sem espaco no frame"), "frame")
+                })?;
+                Some(format!("{offset}(%rbp)"))
+            }
+            Operand::Global(name) => Some(format!("{name}(%rip)")),
+            Operand::Const(ConstValue::String(text)) => {
+                Some(format!(".LS{}(%rip)", self.module.strings.id(text.clone())))
+            }
+            _ => None,
+        })
     }
 
-    #[test]
-    fn emit_function_declares_global_symbol() {
-        let out = emit_function(&asm_simple_return_const(), &StringPool::default()).unwrap();
-
-        assert!(out.contains(".globl main"));
-        assert!(out.contains("main:\n"));
+    fn load_int(&mut self, operand: &Operand, to: Register, size: i64) -> EmitResult {
+        if let Some(address) = self.named_address(operand)? {
+            self.line(format!("leaq {address}, {}", to.name(8)));
+            return Ok(());
+        }
+        if let Operand::Const(ConstValue::Int(0)) = operand {
+            self.line(format!("xorl {0}, {0}", to.name(4)));
+            return Ok(());
+        }
+        if let Some(source) = self.int_source(operand, size) {
+            if source != to.name(size) {
+                self.line(format!("mov{} {source}, {}", suffix(size), to.name(size)));
+            }
+            return Ok(());
+        }
+        match operand {
+            Operand::Const(ConstValue::Int(value)) => {
+                self.line(format!("movabsq ${value}, {}", to.name(8)));
+                Ok(())
+            }
+            _ => Err(codegen_error(format!("{operand} nao e um inteiro"), "mov")),
+        }
     }
 
-    #[test]
-    fn return_const_loads_immediate_into_rax() {
-        let out = emit_function(&asm_simple_return_const(), &StringPool::default()).unwrap();
-
-        assert!(out.contains("movq $42, %rax"));
+    fn store_int(&mut self, from: Register, dst: &Operand, size: i64) -> EmitResult {
+        match self.frame.location(dst) {
+            Some(Location::Int(register)) if register == from => {}
+            Some(Location::Int(register)) => self.line(format!(
+                "mov{} {}, {}",
+                suffix(size),
+                from.name(size),
+                register.name(size)
+            )),
+            Some(Location::Stack(offset)) => {
+                self.line(format!(
+                    "mov{} {}, {offset}(%rbp)",
+                    suffix(size),
+                    from.name(size)
+                ));
+            }
+            _ => {
+                return Err(codegen_error(
+                    format!("{dst} sem lugar para inteiro"),
+                    "mov",
+                ))
+            }
+        }
+        Ok(())
     }
 
-    #[test]
-    fn binary_add_emits_load_add_store() {
-        let f = func(
-            "add",
-            vec!["a", "b"],
-            vec![
-                TacInstr::BinOp {
-                    dst: TempId(0),
-                    op: BinOp::Add,
-                    lhs: Operand::Var("a".to_string()),
-                    rhs: Operand::Var("b".to_string()),
-                    ty: Type::Int,
-                },
-                TacInstr::Return {
-                    val: Some(Operand::Temp(TempId(0))),
-                    ty: None,
-                },
-            ],
-        );
-
-        let out = emit_function(&f, &StringPool::default()).unwrap();
-
-        assert!(out.contains("movq %rdi, -8(%rbp)")); // spill arg a
-        assert!(out.contains("movq %rsi, -16(%rbp)")); // spill arg b
-        assert!(out.contains("addq %rcx, %rax"));
+    /// Texto de um valor de ponto flutuante usável como fonte.
+    fn float_source(&mut self, operand: &Operand, ty: Ty) -> EmitResult<String> {
+        if let Operand::Const(ConstValue::Double(value)) = operand {
+            let bits = if ty == Ty::F32 {
+                (*value as f32).to_bits() as u64
+            } else {
+                value.to_bits()
+            };
+            return Ok(format!(".LF{}(%rip)", self.module.floats.id(bits)));
+        }
+        match self.frame.location(operand) {
+            Some(Location::Float(xmm)) => Ok(format!("%xmm{xmm}")),
+            Some(Location::Stack(offset)) => Ok(format!("{offset}(%rbp)")),
+            _ => Err(codegen_error(
+                format!("{operand} nao e ponto flutuante"),
+                "movsd",
+            )),
+        }
     }
 
-    #[test]
-    fn division_uses_cqto_and_idivq() {
-        let f = func(
-            "divmod",
-            Vec::new(),
-            vec![
-                TacInstr::BinOp {
-                    dst: TempId(0),
-                    op: BinOp::Div,
-                    lhs: Operand::Const(ConstValue::Int(10)),
-                    rhs: Operand::Const(ConstValue::Int(3)),
-                    ty: Type::Int,
-                },
-                TacInstr::Return {
-                    val: Some(Operand::Temp(TempId(0))),
-                    ty: None,
-                },
-            ],
-        );
-
-        let out = emit_function(&f, &StringPool::default()).unwrap();
-
-        assert!(out.contains("cqto"));
-        assert!(out.contains("idivq %rcx"));
+    fn load_float(&mut self, operand: &Operand, xmm: u8, ty: Ty) -> EmitResult {
+        let source = self.float_source(operand, ty)?;
+        if source != format!("%xmm{xmm}") {
+            self.line(format!("mov{} {source}, %xmm{xmm}", float_suffix(ty)));
+        }
+        Ok(())
     }
 
-    #[test]
-    fn modulo_moves_rdx_into_rax() {
-        let f = func(
-            "mod",
-            Vec::new(),
-            vec![TacInstr::BinOp {
-                dst: TempId(0),
-                op: BinOp::Mod,
-                lhs: Operand::Const(ConstValue::Int(10)),
-                rhs: Operand::Const(ConstValue::Int(3)),
-                ty: Type::Int,
-            }],
-        );
-
-        let out = emit_function(&f, &StringPool::default()).unwrap();
-
-        assert!(out.contains("movq %rdx, %rax"));
-    }
-
-    #[test]
-    fn less_than_emits_setl() {
-        let f = func(
-            "less",
-            Vec::new(),
-            vec![TacInstr::BinOp {
-                dst: TempId(0),
-                op: BinOp::Less,
-                lhs: Operand::Const(ConstValue::Int(1)),
-                rhs: Operand::Const(ConstValue::Int(2)),
-                ty: Type::Int,
-            }],
-        );
-
-        let out = emit_function(&f, &StringPool::default()).unwrap();
-
-        assert!(out.contains("cmpq %rcx, %rax"));
-        assert!(out.contains("setl %al"));
-        assert!(out.contains("movzbq %al, %rax"));
-    }
-
-    #[test]
-    fn call_sets_up_arg_registers() {
-        let f = func(
-            "caller",
-            Vec::new(),
-            vec![
-                TacInstr::Call {
-                    dst: Some(TempId(0)),
-                    fn_name: "soma".to_string(),
-                    args: vec![
-                        Operand::Const(ConstValue::Int(2)),
-                        Operand::Const(ConstValue::Int(3)),
-                    ],
-                },
-                TacInstr::Return {
-                    val: Some(Operand::Temp(TempId(0))),
-                    ty: None,
-                },
-            ],
-        );
-
-        let out = emit_function(&f, &StringPool::default()).unwrap();
-
-        assert!(out.contains("movq %rax, %rdi"));
-        assert!(out.contains("movq %rax, %rsi"));
-        assert!(out.contains("call soma"));
-    }
-
-    #[test]
-    fn call_with_seven_args_pushes_one_stack_arg() {
-        let args = (1..=7)
-            .map(|n| Operand::Const(ConstValue::Int(n)))
-            .collect();
-        let f = func(
-            "caller7",
-            Vec::new(),
-            vec![
-                TacInstr::Call {
-                    dst: Some(TempId(0)),
-                    fn_name: "sum7".to_string(),
-                    args,
-                },
-                TacInstr::Return {
-                    val: Some(Operand::Temp(TempId(0))),
-                    ty: None,
-                },
-            ],
-        );
-
-        let out = emit_function(&f, &StringPool::default()).unwrap();
-
-        assert!(out.contains("subq $8, %rsp"));
-        assert!(out.contains("pushq %rax"));
-        assert!(out.contains("call sum7"));
-        assert!(out.contains("addq $16, %rsp"));
-    }
-
-    #[test]
-    fn call_with_eight_args_needs_no_padding() {
-        let args = (1..=8)
-            .map(|n| Operand::Const(ConstValue::Int(n)))
-            .collect();
-        let f = func(
-            "caller8",
-            Vec::new(),
-            vec![TacInstr::Call {
-                dst: Some(TempId(0)),
-                fn_name: "sum8".to_string(),
-                args,
-            }],
-        );
-
-        let out = emit_function(&f, &StringPool::default()).unwrap();
-
-        assert!(!out.contains("subq $8, %rsp"));
-        assert!(out.contains("addq $16, %rsp"));
-    }
-
-    #[test]
-    fn call_with_two_args_emits_no_stack_cleanup() {
-        let out = emit_function(
-            &func(
-                "caller2",
-                Vec::new(),
-                vec![TacInstr::Call {
-                    dst: Some(TempId(0)),
-                    fn_name: "soma".to_string(),
-                    args: vec![
-                        Operand::Const(ConstValue::Int(1)),
-                        Operand::Const(ConstValue::Int(2)),
-                    ],
-                }],
-            ),
-            &StringPool::default(),
-        )
-        .unwrap();
-
-        assert!(!out.contains("pushq %rax"));
-        assert!(!out.contains("addq $16, %rsp"));
-    }
-
-    #[test]
-    fn cond_jump_uses_test_and_jne() {
-        let f = func(
-            "cond",
-            Vec::new(),
-            vec![
-                TacInstr::CondJump {
-                    cond: Operand::Const(ConstValue::Int(1)),
-                    then_label: LabelId(0),
-                    else_label: LabelId(1),
-                },
-                TacInstr::Label(LabelId(0)),
-                TacInstr::Return {
-                    val: Some(Operand::Const(ConstValue::Int(1))),
-                    ty: None,
-                },
-                TacInstr::Label(LabelId(1)),
-                TacInstr::Return {
-                    val: Some(Operand::Const(ConstValue::Int(0))),
-                    ty: None,
-                },
-            ],
-        );
-
-        let out = emit_function(&f, &StringPool::default()).unwrap();
-
-        assert!(out.contains("testq %rax, %rax"));
-        assert!(out.contains("jne .L_cond_L0"));
-        assert!(out.contains("jmp .L_cond_L1"));
-        assert!(out.contains(".L_cond_L0:"));
-        assert!(out.contains(".L_cond_L1:"));
-    }
-
-    #[test]
-    fn epilogue_label_is_emitted_once() {
-        let out = emit_function(&asm_simple_return_const(), &StringPool::default()).unwrap();
-
-        assert_eq!(out.matches(".L_main_epilogue:").count(), 1);
-    }
-
-    #[test]
-    fn emit_program_prepends_text_section() {
-        let prog = TacProgram {
-            globals: Vec::new(),
-            functions: vec![asm_simple_return_const()],
+    fn store_float(&mut self, xmm: u8, dst: &Operand, ty: Ty) -> EmitResult {
+        let target = match self.frame.location(dst) {
+            Some(Location::Float(to)) if to == xmm => return Ok(()),
+            Some(Location::Float(to)) => format!("%xmm{to}"),
+            Some(Location::Stack(offset)) => format!("{offset}(%rbp)"),
+            _ => {
+                return Err(codegen_error(
+                    format!("{dst} sem lugar para ponto flutuante"),
+                    "movsd",
+                ))
+            }
         };
-
-        let out = emit_program(&prog).unwrap();
-
-        assert!(out.starts_with(".text"));
-        assert!(out.contains(".globl main"));
+        self.line(format!("mov{} %xmm{xmm}, {target}", float_suffix(ty)));
+        Ok(())
     }
 
-    #[test]
-    fn logical_and_normalizes_operands() {
-        let f = func(
-            "land",
-            Vec::new(),
-            vec![TacInstr::BinOp {
-                dst: TempId(0),
-                op: BinOp::And,
-                lhs: Operand::Const(ConstValue::Int(1)),
-                rhs: Operand::Const(ConstValue::Int(0)),
-                ty: Type::Int,
-            }],
-        );
-
-        let out = emit_function(&f, &StringPool::default()).unwrap();
-
-        assert!(out.contains("setne %al"));
-        assert!(out.contains("andq %rdx, %rax"));
+    fn float_target(&self, dst: &Operand) -> u8 {
+        match self.frame.location(dst) {
+            Some(Location::Float(xmm)) => xmm,
+            _ => 0,
+        }
     }
 
-    #[test]
-    fn logical_or_emits_orq() {
-        let f = func(
-            "lor",
-            Vec::new(),
-            vec![TacInstr::BinOp {
-                dst: TempId(0),
-                op: BinOp::Or,
-                lhs: Operand::Const(ConstValue::Int(1)),
-                rhs: Operand::Const(ConstValue::Int(0)),
-                ty: Type::Int,
-            }],
-        );
-
-        let out = emit_function(&f, &StringPool::default()).unwrap();
-
-        assert!(out.contains("orq %rdx, %rax"));
+    /// Operando de memória para `[address]`, usando `scratch` se o ponteiro
+    /// estiver na pilha.
+    fn memory(&mut self, address: &Operand, scratch: Register) -> EmitResult<String> {
+        if let Some(named) = self.named_address(address)? {
+            return Ok(named);
+        }
+        if let Some(register) = self.int_register(address) {
+            return Ok(format!("({})", register.name(8)));
+        }
+        self.load_int(address, scratch, 8)?;
+        Ok(format!("({})", scratch.name(8)))
     }
+
+    // ── Função ──────────────────────────────────────────────────────────────
+
+    fn function(&mut self) -> EmitResult {
+        let name = &self.func.name;
+        self.lines.push(format!("    .globl {name}"));
+        self.lines.push(format!("{name}:"));
+        self.line("pushq %rbp");
+        self.line("movq %rsp, %rbp");
+        if self.frame.size > 0 {
+            self.line(format!("subq ${}, %rsp", self.frame.size));
+        }
+        for (register, offset) in self.frame.saved.clone() {
+            self.line(format!("movq {}, {offset}(%rbp)", register.name(8)));
+        }
+        self.receive_params()?;
+
+        let uses = self.count_uses();
+        let func = self.func;
+        let mut at = 0;
+        while at < func.instrs.len() {
+            let instr = &func.instrs[at];
+            let next = func.instrs.get(at + 1);
+            if let (
+                TacInstr::BinOp {
+                    dst,
+                    op,
+                    lhs,
+                    rhs,
+                    ty,
+                },
+                Some(TacInstr::CondJump {
+                    cond,
+                    then_label,
+                    else_label,
+                }),
+            ) = (instr, next)
+            {
+                // Comparação que só alimenta este desvio: dispensa o 0/1.
+                if is_comparison(op) && *cond == Operand::Temp(*dst) && uses.get(&dst.0) == Some(&1)
+                {
+                    let following = func.instrs.get(at + 2);
+                    self.compare_and_branch(
+                        op,
+                        lhs,
+                        rhs,
+                        *ty,
+                        *then_label,
+                        *else_label,
+                        following,
+                    )?;
+                    at += 2;
+                    continue;
+                }
+            }
+            self.instr(instr, next)?;
+            at += 1;
+        }
+        if !func.instrs.last().is_some_and(TacInstr::is_terminator) {
+            self.epilogue();
+        }
+        Ok(())
+    }
+
+    fn count_uses(&self) -> HashMap<u32, usize> {
+        let mut uses = HashMap::new();
+        for operand in self.func.instrs.iter().flat_map(TacInstr::uses) {
+            if let Operand::Temp(id) = operand {
+                *uses.entry(id.0).or_insert(0) += 1;
+            }
+        }
+        uses
+    }
+
+    fn receive_params(&mut self) -> EmitResult {
+        let (mut ints, mut floats, mut on_stack) = (0, 0, 0);
+        for (name, ty) in self.func.params.iter().zip(&self.func.param_tys) {
+            let param = Operand::Var(name.clone());
+            let in_register = if ty.is_float() {
+                floats += 1;
+                floats <= MAX_FLOAT_ARGS
+            } else {
+                ints += 1;
+                ints <= MAX_REG_ARGS
+            };
+            if !in_register {
+                let offset = stack_arg_offset(MAX_REG_ARGS + on_stack);
+                on_stack += 1;
+                if ty.is_float() {
+                    self.line(format!("mov{} {offset}(%rbp), %xmm0", float_suffix(*ty)));
+                    // `%xmm0` já foi guardado: este é, no mínimo, o nono float.
+                    self.store_float(0, &param, *ty)?;
+                } else {
+                    self.line(format!("movq {offset}(%rbp), %rax"));
+                    self.store_int(Register::Rax, &param, ty.size().max(4))?;
+                }
+            } else if ty.is_float() {
+                self.store_float(floats as u8 - 1, &param, *ty)?;
+            } else {
+                self.store_int(ARG_REGISTERS[ints - 1], &param, ty.size().max(4))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn epilogue(&mut self) {
+        for (register, offset) in self.frame.saved.clone() {
+            self.line(format!("movq {offset}(%rbp), {}", register.name(8)));
+        }
+        self.line("leave");
+        self.line("ret");
+    }
+
+    // ── Instruções ──────────────────────────────────────────────────────────
+
+    fn instr(&mut self, instr: &TacInstr, next: Option<&TacInstr>) -> EmitResult {
+        match instr {
+            TacInstr::Label(label) => {
+                let label = self.label(*label);
+                self.lines.push(format!("{label}:"));
+            }
+            TacInstr::Jump { label } => {
+                let label = self.label(*label);
+                self.line(format!("jmp {label}"));
+            }
+            TacInstr::CondJump {
+                cond,
+                then_label,
+                else_label,
+            } => {
+                match self.int_register(cond) {
+                    Some(register) => self.line(format!("testl {0}, {0}", register.name(4))),
+                    None => {
+                        self.load_int(cond, Register::Rax, 4)?;
+                        self.line("testl %eax, %eax");
+                    }
+                }
+                self.branch("ne", *then_label, *else_label, next);
+            }
+            TacInstr::BinOp {
+                dst,
+                op,
+                lhs,
+                rhs,
+                ty,
+            } => {
+                let dst = Operand::Temp(*dst);
+                if is_comparison(op) {
+                    self.compare_to_value(&dst, op, lhs, rhs, *ty)?;
+                } else if ty.is_float() {
+                    self.float_binop(&dst, op, lhs, rhs, *ty)?;
+                } else {
+                    self.int_binop(&dst, op, lhs, rhs, *ty)?;
+                }
+            }
+            TacInstr::UnOp { dst, op, src, ty } => {
+                self.unop(&Operand::Temp(*dst), op, src, *ty)?;
+            }
+            TacInstr::Copy { dst, src, ty } if ty.is_float() => {
+                let target = self.float_target(dst);
+                self.load_float(src, target, *ty)?;
+                self.store_float(target, dst, *ty)?;
+            }
+            TacInstr::Copy { dst, src, ty } => {
+                let size = ty.size().max(4);
+                let source = self.int_register(src);
+                match (self.int_register(dst), source) {
+                    (None, Some(from)) => self.store_int(from, dst, size)?,
+                    (to, _) => {
+                        let to = to.unwrap_or(Register::Rax);
+                        self.load_int(src, to, size)?;
+                        self.store_int(to, dst, size)?;
+                    }
+                }
+            }
+            TacInstr::Cast { dst, src, from, to } => {
+                self.cast(&Operand::Temp(*dst), src, *from, *to)?;
+            }
+            TacInstr::Load { dst, addr, ty } => {
+                let dst = Operand::Temp(*dst);
+                let address = self.memory(addr, Register::Rcx)?;
+                if ty.is_float() {
+                    let target = self.float_target(&dst);
+                    self.line(format!("mov{} {address}, %xmm{target}", float_suffix(*ty)));
+                    self.store_float(target, &dst, *ty)?;
+                } else {
+                    let target = self.int_register(&dst).unwrap_or(Register::Rax);
+                    let (op, size) = match ty {
+                        Ty::I8 => ("movsbl", 4),
+                        Ty::U8 => ("movzbl", 4),
+                        Ty::I16 => ("movswl", 4),
+                        Ty::U16 => ("movzwl", 4),
+                        Ty::I32 | Ty::U32 => ("movl", 4),
+                        _ => ("movq", 8),
+                    };
+                    self.line(format!("{op} {address}, {}", target.name(size)));
+                    self.store_int(target, &dst, size)?;
+                }
+            }
+            TacInstr::Store { addr, src, ty } => {
+                let address = self.memory(addr, Register::Rcx)?;
+                if ty.is_float() {
+                    self.load_float(src, 0, *ty)?;
+                    self.line(format!("mov{} %xmm0, {address}", float_suffix(*ty)));
+                    return Ok(());
+                }
+                let size = ty.size();
+                let value = match (src, self.int_register(src)) {
+                    (_, Some(register)) => register.name(size).to_string(),
+                    (Operand::Const(ConstValue::Int(value)), _)
+                        if i32::try_from(*value).is_ok() =>
+                    {
+                        format!("${value}")
+                    }
+                    _ => {
+                        self.load_int(src, Register::Rax, size.max(4))?;
+                        Register::Rax.name(size).to_string()
+                    }
+                };
+                self.line(format!("mov{} {value}, {address}", suffix(size)));
+            }
+            TacInstr::CopyBlock { dst, src, size } => {
+                self.load_int(src, Register::Rsi, 8)?;
+                self.load_int(dst, Register::Rdi, 8)?;
+                if *size > INLINE_BLOCK {
+                    self.line(format!("movl ${size}, %ecx"));
+                    self.line("rep movsb");
+                } else {
+                    for (offset, part) in chunks(*size) {
+                        let (mov, rax) = (suffix(part), Register::Rax.name(part));
+                        self.line(format!("mov{mov} {offset}(%rsi), {rax}"));
+                        self.line(format!("mov{mov} {rax}, {offset}(%rdi)"));
+                    }
+                }
+            }
+            TacInstr::ZeroBlock { addr, size } => {
+                self.load_int(addr, Register::Rdi, 8)?;
+                if *size > INLINE_BLOCK {
+                    self.line(format!("movl ${size}, %ecx"));
+                    self.line("xorl %eax, %eax");
+                    self.line("rep stosb");
+                } else {
+                    for (offset, part) in chunks(*size) {
+                        self.line(format!("mov{} $0, {offset}(%rdi)", suffix(part)));
+                    }
+                }
+            }
+            TacInstr::Call {
+                dst,
+                fn_name,
+                args,
+                arg_tys,
+                ret,
+            } => self.call(dst.map(Operand::Temp), fn_name, args, arg_tys, *ret)?,
+            TacInstr::Return { val, ty } => {
+                if let (Some(val), Some(ty)) = (val, ty) {
+                    if ty.is_float() {
+                        self.load_float(val, 0, *ty)?;
+                    } else {
+                        self.load_int(val, Register::Rax, ty.size().max(4))?;
+                    }
+                }
+                self.epilogue();
+            }
+        }
+        Ok(())
+    }
+
+    fn int_binop(
+        &mut self,
+        dst: &Operand,
+        op: &BinOp,
+        lhs: &Operand,
+        rhs: &Operand,
+        ty: Ty,
+    ) -> EmitResult {
+        let size = ty.size();
+        let sfx = suffix(size);
+        let target = self.int_register(dst);
+
+        if matches!(op, BinOp::Div | BinOp::Mod) {
+            self.load_int(lhs, Register::Rax, size)?;
+            let divisor = match (rhs, self.int_source(rhs, size)) {
+                (Operand::Temp(_) | Operand::Var(_), Some(source)) => source,
+                _ => {
+                    self.load_int(rhs, Register::Rcx, size)?;
+                    Register::Rcx.name(size).to_string()
+                }
+            };
+            if ty.is_signed() {
+                self.line(if size == 4 { "cltd" } else { "cqto" });
+                self.line(format!("idiv{sfx} {divisor}"));
+            } else {
+                self.line("xorl %edx, %edx");
+                self.line(format!("div{sfx} {divisor}"));
+            }
+            let result = if *op == BinOp::Div {
+                Register::Rax
+            } else {
+                Register::Rdx
+            };
+            return self.store_int(result, dst, size);
+        }
+
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            let mnemonic = match (op, ty.is_signed()) {
+                (BinOp::Shl, _) => "sal",
+                (_, true) => "sar",
+                (_, false) => "shr",
+            };
+            let amount = if let Operand::Const(ConstValue::Int(value)) = rhs {
+                format!("${}", value & 63)
+            } else {
+                self.load_int(rhs, Register::Rcx, 4)?;
+                "%cl".to_string()
+            };
+            let work = target
+                .filter(|register| self.int_register(rhs) != Some(*register))
+                .unwrap_or(Register::Rax);
+            self.load_int(lhs, work, size)?;
+            self.line(format!("{mnemonic}{sfx} {amount}, {}", work.name(size)));
+            return self.store_int(work, dst, size);
+        }
+
+        // Calcula direto no destino, a menos que ele guarde o operando direito.
+        let commutes = *op != BinOp::Sub;
+        let (lhs, rhs) = match target {
+            Some(register) if commutes && self.int_register(rhs) == Some(register) => (rhs, lhs),
+            _ => (lhs, rhs),
+        };
+        let work = target
+            .filter(|register| self.int_register(rhs) != Some(*register))
+            .unwrap_or(Register::Rax);
+        let source = match self.int_source(rhs, size) {
+            Some(source) => source,
+            None => {
+                self.load_int(rhs, Register::Rcx, size)?;
+                Register::Rcx.name(size).to_string()
+            }
+        };
+        self.load_int(lhs, work, size)?;
+        let acc = work.name(size);
+        let mnemonic = match op {
+            BinOp::Add => "add",
+            BinOp::Sub => "sub",
+            BinOp::Mul if source.starts_with('$') => {
+                self.line(format!("imul{sfx} {source}, {acc}, {acc}"));
+                return self.store_int(work, dst, size);
+            }
+            BinOp::Mul => "imul",
+            BinOp::BitAnd => "and",
+            BinOp::BitOr => "or",
+            BinOp::BitXor => "xor",
+            _ => {
+                return Err(codegen_error(
+                    "operador logico deveria ter virado desvio",
+                    "binop",
+                ))
+            }
+        };
+        self.line(format!("{mnemonic}{sfx} {source}, {acc}"));
+        self.store_int(work, dst, size)
+    }
+
+    fn float_binop(
+        &mut self,
+        dst: &Operand,
+        op: &BinOp,
+        lhs: &Operand,
+        rhs: &Operand,
+        ty: Ty,
+    ) -> EmitResult {
+        let mnemonic = match op {
+            BinOp::Add => "add",
+            BinOp::Sub => "sub",
+            BinOp::Mul => "mul",
+            BinOp::Div => "div",
+            _ => return Err(codegen_error("operacao invalida em float", "binop")),
+        };
+        let source = self.float_source(rhs, ty)?;
+        let target = self.float_target(dst);
+        let work = if source == format!("%xmm{target}") {
+            0
+        } else {
+            target
+        };
+        self.load_float(lhs, work, ty)?;
+        self.line(format!(
+            "{mnemonic}{} {source}, %xmm{work}",
+            float_suffix(ty)
+        ));
+        self.store_float(work, dst, ty)
+    }
+
+    fn unop(&mut self, dst: &Operand, op: &UnOp, src: &Operand, ty: Ty) -> EmitResult {
+        if ty.is_float() {
+            // Negar é inverter o bit de sinal; `0 - x` erraria no zero.
+            let mask = Operand::Const(ConstValue::Double(-0.0));
+            let mask = self.float_source(&mask, ty)?;
+            self.load_float(src, 0, ty)?;
+            self.line(format!("mov{} {mask}, %xmm1", float_suffix(ty)));
+            self.line("xorps %xmm1, %xmm0");
+            return self.store_float(0, dst, ty);
+        }
+        let size = ty.size();
+        let work = self.int_register(dst).unwrap_or(Register::Rax);
+        match op {
+            UnOp::Neg | UnOp::BitNot => {
+                let mnemonic = if *op == UnOp::Neg { "neg" } else { "not" };
+                self.load_int(src, work, size)?;
+                self.line(format!("{mnemonic}{} {}", suffix(size), work.name(size)));
+                self.store_int(work, dst, size)
+            }
+            UnOp::Not => {
+                self.load_int(src, Register::Rax, 4)?;
+                self.line("testl %eax, %eax");
+                self.line("sete %al");
+                self.line(format!("movzbl %al, {}", work.name(4)));
+                self.store_int(work, dst, 4)
+            }
+            UnOp::Deref | UnOp::AddrOf => Err(codegen_error("operador de endereco na TAC", "unop")),
+        }
+    }
+
+    // ── Comparações e desvios ───────────────────────────────────────────────
+
+    /// Emite a comparação e devolve a condição que a torna verdadeira.
+    fn compare(
+        &mut self,
+        op: &BinOp,
+        lhs: &Operand,
+        rhs: &Operand,
+        ty: Ty,
+    ) -> EmitResult<&'static str> {
+        if ty.is_float() {
+            // `ucomisd` marca "abaixo" também para NaN. Trocar os lados de `<` e
+            // `<=` permite testar sempre "acima", que é falso com NaN.
+            let (lhs, rhs, cond) = match op {
+                BinOp::Less => (rhs, lhs, "a"),
+                BinOp::Leq => (rhs, lhs, "ae"),
+                BinOp::Greater => (lhs, rhs, "a"),
+                BinOp::Geq => (lhs, rhs, "ae"),
+                BinOp::Eq => (lhs, rhs, "e"),
+                _ => (lhs, rhs, "ne"),
+            };
+            self.load_float(lhs, 0, ty)?;
+            let source = self.float_source(rhs, ty)?;
+            self.line(format!("ucomi{} {source}, %xmm0", float_suffix(ty)));
+            return Ok(cond);
+        }
+
+        let size = ty.size();
+        let left = match self.int_register(lhs) {
+            Some(register) => register,
+            None => {
+                self.load_int(lhs, Register::Rax, size)?;
+                Register::Rax
+            }
+        };
+        let left = left.name(size);
+        let sfx = suffix(size);
+        if *rhs == Operand::Const(ConstValue::Int(0)) {
+            self.line(format!("test{sfx} {left}, {left}"));
+        } else {
+            let source = match self.int_source(rhs, size) {
+                Some(source) => source,
+                None => {
+                    self.load_int(rhs, Register::Rcx, size)?;
+                    Register::Rcx.name(size).to_string()
+                }
+            };
+            self.line(format!("cmp{sfx} {source}, {left}"));
+        }
+        Ok(condition(op, ty.is_signed()))
+    }
+
+    fn compare_to_value(
+        &mut self,
+        dst: &Operand,
+        op: &BinOp,
+        lhs: &Operand,
+        rhs: &Operand,
+        ty: Ty,
+    ) -> EmitResult {
+        let cond = self.compare(op, lhs, rhs, ty)?;
+        self.line(format!("set{cond} %al"));
+        if ty.is_float() {
+            // NaN nunca é igual a nada: a paridade denuncia a comparação sem ordem.
+            match op {
+                BinOp::Eq => {
+                    self.line("setnp %cl");
+                    self.line("andb %cl, %al");
+                }
+                BinOp::Neq => {
+                    self.line("setp %cl");
+                    self.line("orb %cl, %al");
+                }
+                _ => {}
+            }
+        }
+        let work = self.int_register(dst).unwrap_or(Register::Rax);
+        self.line(format!("movzbl %al, {}", work.name(4)));
+        self.store_int(work, dst, 4)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compare_and_branch(
+        &mut self,
+        op: &BinOp,
+        lhs: &Operand,
+        rhs: &Operand,
+        ty: Ty,
+        then_label: LabelId,
+        else_label: LabelId,
+        next: Option<&TacInstr>,
+    ) -> EmitResult {
+        let cond = self.compare(op, lhs, rhs, ty)?;
+        if ty.is_float() {
+            let unordered = match op {
+                BinOp::Eq => Some(else_label),
+                BinOp::Neq => Some(then_label),
+                _ => None,
+            };
+            if let Some(label) = unordered {
+                let label = self.label(label);
+                self.line(format!("jp {label}"));
+            }
+        }
+        self.branch(cond, then_label, else_label, next);
+        Ok(())
+    }
+
+    /// Desvia para `then_label` se `cond`; aproveita a queda para o próximo rótulo.
+    fn branch(
+        &mut self,
+        cond: &str,
+        then_label: LabelId,
+        else_label: LabelId,
+        next: Option<&TacInstr>,
+    ) {
+        let (then_name, else_name) = (self.label(then_label), self.label(else_label));
+        if next == Some(&TacInstr::Label(then_label)) {
+            self.line(format!("j{} {else_name}", negate(cond)));
+        } else {
+            self.line(format!("j{cond} {then_name}"));
+            if next != Some(&TacInstr::Label(else_label)) {
+                self.line(format!("jmp {else_name}"));
+            }
+        }
+    }
+
+    // ── Conversões ──────────────────────────────────────────────────────────
+
+    fn cast(&mut self, dst: &Operand, src: &Operand, from: Ty, to: Ty) -> EmitResult {
+        match (from.is_float(), to.is_float()) {
+            (true, true) => {
+                let source = self.float_source(src, from)?;
+                let target = self.float_target(dst);
+                let op = if to == Ty::F32 {
+                    "cvtsd2ss"
+                } else {
+                    "cvtss2sd"
+                };
+                self.line(format!("{op} {source}, %xmm{target}"));
+                self.store_float(target, dst, to)
+            }
+            (true, false) => self.float_to_int(dst, src, from, to),
+            (false, true) => self.int_to_float(dst, src, from, to),
+            (false, false) => self.int_to_int(dst, src, from, to),
+        }
+    }
+
+    fn int_to_int(&mut self, dst: &Operand, src: &Operand, from: Ty, to: Ty) -> EmitResult {
+        let work = self.int_register(dst).unwrap_or(Register::Rax);
+        if to.size() == 8 && from.size() < 8 {
+            if from.is_signed() {
+                let source = match (src, self.int_source(src, 4)) {
+                    (Operand::Temp(_) | Operand::Var(_), Some(source)) => source,
+                    _ => {
+                        self.load_int(src, Register::Rax, 4)?;
+                        "%eax".to_string()
+                    }
+                };
+                self.line(format!("movslq {source}, {}", work.name(8)));
+            } else {
+                // Escrever em um registrador de 32 bits zera a metade alta, mas só
+                // se houver escrita: não dá para pular o `mov` para si mesmo.
+                self.load_int(src, Register::Rax, 4)?;
+                self.line(format!("movl %eax, {}", work.name(4)));
+            }
+            return self.store_int(work, dst, 8);
+        }
+        if to.size() == 8 {
+            self.load_int(src, work, 8)?;
+            return self.store_int(work, dst, 8);
+        }
+        if to.size() == 4 {
+            self.load_int(src, work, 4)?;
+            return self.store_int(work, dst, 4);
+        }
+        self.load_int(src, Register::Rax, 4)?;
+        self.narrow(work, to);
+        self.store_int(work, dst, 4)
+    }
+
+    /// Reduz `%eax` a um tipo de 1 ou 2 bytes, estendido de volta em `to_reg`.
+    fn narrow(&mut self, to_reg: Register, to: Ty) {
+        let (op, part) = match to {
+            Ty::I8 => ("movsbl", "%al"),
+            Ty::U8 => ("movzbl", "%al"),
+            Ty::I16 => ("movswl", "%ax"),
+            _ => ("movzwl", "%ax"),
+        };
+        self.line(format!("{op} {part}, {}", to_reg.name(4)));
+    }
+
+    fn int_to_float(&mut self, dst: &Operand, src: &Operand, from: Ty, to: Ty) -> EmitResult {
+        let sfx = float_suffix(to);
+        let target = self.float_target(dst);
+        // O `cvtsi2sd` só escreve a parte baixa; zerar antes corta a dependência.
+        self.line(format!("xorps %xmm{target}, %xmm{target}"));
+        match from {
+            Ty::U32 => {
+                self.load_int(src, Register::Rax, 4)?;
+                self.line("movl %eax, %eax");
+                self.line(format!("cvtsi2{sfx}q %rax, %xmm{target}"));
+            }
+            Ty::U64 => {
+                // Acima de 2^63 o valor pareceria negativo: converte a metade,
+                // preservando o último bit para o arredondamento, e dobra.
+                self.load_int(src, Register::Rax, 8)?;
+                let (big, done) = (self.local_label("big"), self.local_label("done"));
+                self.line("testq %rax, %rax");
+                self.line(format!("js {big}"));
+                self.line(format!("cvtsi2{sfx}q %rax, %xmm{target}"));
+                self.line(format!("jmp {done}"));
+                self.lines.push(format!("{big}:"));
+                self.line("movq %rax, %rcx");
+                self.line("shrq $1, %rax");
+                self.line("andl $1, %ecx");
+                self.line("orq %rcx, %rax");
+                self.line(format!("cvtsi2{sfx}q %rax, %xmm{target}"));
+                self.line(format!("add{sfx} %xmm{target}, %xmm{target}"));
+                self.lines.push(format!("{done}:"));
+            }
+            _ => {
+                let size = from.size().max(4);
+                self.load_int(src, Register::Rax, size)?;
+                let register = Register::Rax.name(size);
+                self.line(format!(
+                    "cvtsi2{sfx}{} {register}, %xmm{target}",
+                    suffix(size)
+                ));
+            }
+        }
+        self.store_float(target, dst, to)
+    }
+
+    fn float_to_int(&mut self, dst: &Operand, src: &Operand, from: Ty, to: Ty) -> EmitResult {
+        let sfx = float_suffix(from);
+        let work = self.int_register(dst).unwrap_or(Register::Rax);
+        match to {
+            Ty::U64 => {
+                // `cvttsd2si` só vai até 2^63: acima disso, desconta e repõe o bit.
+                let limit = Operand::Const(ConstValue::Double(9223372036854775808.0));
+                let limit = self.float_source(&limit, from)?;
+                let (big, done) = (self.local_label("big"), self.local_label("done"));
+                self.load_float(src, 0, from)?;
+                self.line(format!("ucomi{sfx} {limit}, %xmm0"));
+                self.line(format!("jae {big}"));
+                self.line(format!("cvtt{sfx}2siq %xmm0, %rax"));
+                self.line(format!("jmp {done}"));
+                self.lines.push(format!("{big}:"));
+                self.line(format!("sub{sfx} {limit}, %xmm0"));
+                self.line(format!("cvtt{sfx}2siq %xmm0, %rax"));
+                self.line("btcq $63, %rax");
+                self.lines.push(format!("{done}:"));
+                self.store_int(Register::Rax, dst, 8)
+            }
+            Ty::I64 | Ty::U32 => {
+                let source = self.float_source(src, from)?;
+                self.line(format!("cvtt{sfx}2siq {source}, {}", work.name(8)));
+                self.store_int(work, dst, to.size())
+            }
+            _ => {
+                let source = self.float_source(src, from)?;
+                self.line(format!("cvtt{sfx}2sil {source}, %eax"));
+                if to.size() < 4 {
+                    self.narrow(Register::Rax, to);
+                }
+                self.store_int(Register::Rax, dst, 4)
+            }
+        }
+    }
+
+    /// Rótulo interno a uma instrução; a posição no texto o torna único.
+    fn local_label(&self, kind: &str) -> String {
+        format!(".L_{}_{kind}{}", self.func.name, self.lines.len())
+    }
+
+    // ── Chamadas ────────────────────────────────────────────────────────────
+
+    /// O alocador garante que nenhum argumento está em um registrador volátil,
+    /// então encher os registradores de argumento não destrói os próximos.
+    fn call(
+        &mut self,
+        dst: Option<Operand>,
+        name: &str,
+        args: &[Operand],
+        tys: &[Ty],
+        ret: Option<Ty>,
+    ) -> EmitResult {
+        let mut ints = Vec::new();
+        let mut floats = Vec::new();
+        let mut stack = Vec::new();
+        for (arg, ty) in args.iter().zip(tys) {
+            let (group, limit) = if ty.is_float() {
+                (&mut floats, MAX_FLOAT_ARGS)
+            } else {
+                (&mut ints, MAX_REG_ARGS)
+            };
+            if group.len() < limit {
+                group.push((arg, *ty));
+            } else {
+                stack.push((arg, *ty));
+            }
+        }
+
+        let padding = stack.len() % 2 * 8;
+        if padding > 0 {
+            self.line("subq $8, %rsp");
+        }
+        for (arg, ty) in stack.iter().rev() {
+            if ty.is_float() {
+                self.load_float(arg, 0, *ty)?;
+                self.line("movq %xmm0, %rax");
+            } else {
+                self.load_int(arg, Register::Rax, ty.size().max(4))?;
+            }
+            self.line("pushq %rax");
+        }
+        for (index, (arg, ty)) in ints.iter().enumerate() {
+            self.load_int(arg, ARG_REGISTERS[index], ty.size().max(4))?;
+        }
+        for (index, (arg, ty)) in floats.iter().enumerate() {
+            self.load_float(arg, index as u8, *ty)?;
+        }
+
+        if self.module.defined.contains(name) {
+            self.line(format!("call {name}"));
+        } else {
+            // Funções variádicas leem em `%al` quantos `xmm` foram usados.
+            self.line(format!("movl ${}, %eax", floats.len()));
+            self.line(format!("call {name}@PLT"));
+        }
+        let pushed = stack.len() * 8 + padding;
+        if pushed > 0 {
+            self.line(format!("addq ${pushed}, %rsp"));
+        }
+
+        match (dst, ret) {
+            (Some(dst), Some(ty)) if ty.is_float() => self.store_float(0, &dst, ty),
+            (Some(dst), Some(ty)) => self.store_int(Register::Rax, &dst, ty.size().max(4)),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Divide um bloco em partes de 8, 4, 2 e 1 bytes: `(deslocamento, tamanho)`.
+fn chunks(size: i64) -> Vec<(i64, i64)> {
+    let mut parts = Vec::new();
+    let mut offset = 0;
+    for part in [8, 4, 2, 1] {
+        while size - offset >= part {
+            parts.push((offset, part));
+            offset += part;
+        }
+    }
+    parts
 }

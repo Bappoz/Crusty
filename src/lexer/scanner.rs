@@ -4,7 +4,8 @@ use crate::common::errors::{
     types::{CompilerError, LexicalError, LexicalErrorKind},
 };
 use crate::common::input::source::SourceFile;
-use crate::common::utils::char_utils::is_ident_start;
+use crate::common::utils::char_utils::{is_ident_continue, is_ident_start};
+use crate::lexer::preprocessor::{expand, header_macros, header_prelude, Directive, Macro};
 use crate::lexer::rules::{
     identifiers::IdentifierRules, literals::LiteralsRules, operators::OperatorRules,
 };
@@ -17,6 +18,8 @@ pub struct Scanner {
     pub builtins: BuiltinsLibs,
     /// Pilha de delimitadores abertos ainda não fechados: (char, linha, coluna)
     delimiter_stack: Vec<(char, usize, usize)>,
+    /// Diretivas encontradas, com o índice do token a partir do qual valem.
+    directives: Vec<(usize, Directive)>,
     /// Posição (em bytes) do início do token sendo reconhecido; capturada antes de consumir o primeiro char.
     pub(crate) token_start: usize,
 }
@@ -30,6 +33,7 @@ impl Scanner {
             diagnostics: Vec::new(),
             builtins: BuiltinsLibs::default(),
             delimiter_stack: Vec::new(),
+            directives: Vec::new(),
             token_start: 0,
         }
     }
@@ -47,7 +51,7 @@ impl Scanner {
         }
 
         // Delimitadores abertos sem fechamento → um diagnóstico por abertura
-        let unclosed: Vec<(char, usize, usize)> = self.delimiter_stack.drain(..).collect();
+        let unclosed: Vec<(char, usize, usize)> = std::mem::take(&mut self.delimiter_stack);
         for (c, line, col) in unclosed {
             self.diagnostics.push(CompilerError::Lexical(LexicalError {
                 span: Span {
@@ -63,33 +67,118 @@ impl Scanner {
         // Sempre termina com EOF para o parser saber que acabou
         self.token_start = self.src.pos;
         self.emit_at(TokenKind::Eof, self.src.line(), self.src.col());
+        let directives = std::mem::take(&mut self.directives);
+        let tokens = std::mem::take(&mut self.tokens);
+        self.tokens = expand(tokens, directives, &mut self.diagnostics);
         &self.tokens
     }
 
+    /// Troca cada `#include <...>` conhecido pelo texto equivalente, linha a linha.
     fn preprocess_builtin_includes(&mut self) {
         let source = self.src.source.as_str();
-        if !source.contains("#include <stdbool.h>") && !source.contains("#include <stdio.h>") {
+        if !source.contains("#") {
             return;
         }
 
-        let mut rewritten = String::new();
+        let mut rewritten = String::with_capacity(source.len());
+        let mut builtins = self.builtins;
+        let mut headers: Vec<String> = Vec::new();
         for line in source.lines() {
-            let trimmed = line.trim();
-            if trimmed == "#include <stdbool.h>" {
-                self.builtins.stdbool = true;
-                rewritten.push_str("typedef int bool;\n");
-            } else if trimmed == "#include <stdio.h>" {
-                self.builtins.stdio = true;
-                rewritten.push('\n');
-            } else {
-                rewritten.push_str(line);
-                rewritten.push('\n');
+            let header = included_header(line);
+            let prelude = header
+                .filter(|name| !headers.iter().any(|seen| seen == name))
+                .and_then(|name| header_prelude(name, &mut builtins));
+            match (header, prelude) {
+                (Some(name), Some(text)) => {
+                    rewritten.push_str(text);
+                    headers.push(name.to_string());
+                }
+                (Some(_), None) => {}
+                (None, _) => rewritten.push_str(line),
+            }
+            rewritten.push('\n');
+        }
+
+        self.builtins = builtins;
+        for header in &headers {
+            for (name, body) in header_macros(header) {
+                let definition = Macro {
+                    params: None,
+                    body: lex_fragment(body, 1, &mut self.diagnostics),
+                };
+                self.directives
+                    .push((0, Directive::Define(name.to_string(), definition)));
             }
         }
 
         let old_path = self.src.path.clone();
         self.src = SourceFile::from_string(rewritten);
         self.src.path = old_path;
+    }
+
+    /// Consome uma linha `#...` (com continuação por `\`) e registra a diretiva.
+    fn lex_directive(&mut self) {
+        let line = self.src.line();
+        let col = self.src.col();
+        let mut text = String::new();
+        while let Some(c) = self.src.peek() {
+            if c == '\n' {
+                break;
+            }
+            self.src.advance();
+            if c == '\\' && self.src.peek() == Some('\n') {
+                self.src.advance();
+                text.push(' ');
+            } else {
+                text.push(c);
+            }
+        }
+
+        let text = text.trim_start_matches('#').trim_start();
+        let word_len = text
+            .find(|c: char| !c.is_alphabetic())
+            .unwrap_or(text.len());
+        let (word, rest) = text.split_at(word_len);
+        match word {
+            "define" => self.lex_define(rest.trim_start(), line),
+            "undef" => self
+                .directives
+                .push((self.tokens.len(), Directive::Undef(rest.trim().to_string()))),
+            "include" | "pragma" | "line" | "" => {}
+            other => self.diagnostics.push(CompilerError::Lexical(LexicalError {
+                span: Span {
+                    line,
+                    end_line: line,
+                    column_start: col,
+                    column_end: col + other.len() + 1,
+                },
+                kind: LexicalErrorKind::UnsupportedDirective(other.to_string()),
+            })),
+        }
+    }
+
+    fn lex_define(&mut self, text: &str, line: usize) {
+        let name_len = text
+            .find(|c: char| !is_ident_continue(c))
+            .unwrap_or(text.len());
+        let (name, rest) = text.split_at(name_len);
+        // Só é macro de função se o `(` vier colado ao nome.
+        let (params, body) = match rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+            Some((list, body)) => {
+                let params = list
+                    .split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                (Some(params), body)
+            }
+            None => (None, rest),
+        };
+        let body = lex_fragment(body, line, &mut self.diagnostics);
+        self.directives.push((
+            self.tokens.len(),
+            Directive::Define(name.to_string(), Macro { params, body }),
+        ));
     }
 
     /// Lê o próximo char e despacha para o método de lexing correto conforme o caractere.
@@ -150,8 +239,6 @@ impl Scanner {
             }
 
             // Pontuação simples sem lookahead
-            '%' => self.emit_at(TokenKind::Percent, line, col),
-            '^' => self.emit_at(TokenKind::Caret, line, col),
             '~' => self.emit_at(TokenKind::Tilde, line, col),
             '.' => self.emit_at(TokenKind::Dot, line, col),
             ';' => self.emit_at(TokenKind::Semicolon, line, col),
@@ -160,7 +247,7 @@ impl Scanner {
             '?' => self.emit_at(TokenKind::Question, line, col),
 
             // Operadores (simples e compostos) — delega para operators.rs
-            '+' | '-' | '*' | '/' | '=' | '!' | '<' | '>' | '&' | '|' => {
+            '+' | '-' | '*' | '/' | '%' | '=' | '!' | '<' | '>' | '&' | '|' | '^' => {
                 self.lex_operator(c, line, col)
             }
 
@@ -241,9 +328,7 @@ impl Scanner {
 
             // Diretivas de pré-processador: #include, #define, etc.
             if self.src.peek() == Some('#') {
-                while !matches!(self.src.peek(), Some('\n') | None) {
-                    self.src.advance();
-                }
+                self.lex_directive();
                 continue;
             }
 
@@ -296,4 +381,35 @@ impl Scanner {
             kind: LexicalErrorKind::UnterminatedLiteral(lit.to_string()),
         }));
     }
+}
+
+/// Nome do cabeçalho em `#include <nome>`, ou `None` se a linha não for um include.
+fn included_header(line: &str) -> Option<&str> {
+    line.trim()
+        .strip_prefix('#')?
+        .trim_start()
+        .strip_prefix("include")?
+        .trim()
+        .strip_prefix('<')?
+        .split_once('>')
+        .map(|(name, _)| name.trim())
+}
+
+/// Tokeniza o corpo de uma macro. Delimitadores soltos são permitidos ali.
+fn lex_fragment(text: &str, line: usize, diagnostics: &mut Vec<CompilerError>) -> Vec<Token> {
+    let mut scanner = Scanner::new(SourceFile::from_string(text));
+    scanner.src.set_line(line);
+    scanner.scan();
+    scanner.tokens.pop();
+    diagnostics.extend(scanner.diagnostics.into_iter().filter(|d| {
+        !matches!(
+            d,
+            CompilerError::Lexical(LexicalError {
+                kind: LexicalErrorKind::UnclosedDelimiter(_)
+                    | LexicalErrorKind::UnexpectedClosingDelimiter(_),
+                ..
+            })
+        )
+    }));
+    scanner.tokens
 }

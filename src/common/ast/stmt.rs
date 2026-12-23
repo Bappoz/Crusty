@@ -20,6 +20,10 @@ pub enum Stmt {
     ExprStmt(Expr, Span),
     Return(Option<Expr>, Span),
     VarDecl(QualifierType, String, Option<Expr>, Span),
+    /// `int a, *b = 0, c[3];`: várias declarações no mesmo escopo.
+    DeclList(Vec<Stmt>, Span),
+    /// Variável local `static`: a declaração interna vive o programa todo.
+    StaticDecl(Box<Stmt>, Span),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +53,8 @@ impl Stmt {
             Stmt::ExprStmt(_, s) => s.clone(),
             Stmt::Return(_, s) => s.clone(),
             Stmt::VarDecl(_, _, _, s) => s.clone(),
+            Stmt::DeclList(_, s) => s.clone(),
+            Stmt::StaticDecl(_, s) => s.clone(),
         }
     }
 }

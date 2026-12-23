@@ -40,16 +40,39 @@ mod tests {
 
     #[test]
     fn lex_integer_literals_with_suffix_single_token() {
-        // Deve emitir exatamente um token IntLiteral, sem tokens extras
-        assert_eq!(scan("42u"), vec![TokenKind::IntLiteral(42)]);
-        assert_eq!(scan("42U"), vec![TokenKind::IntLiteral(42)]);
-        assert_eq!(scan("42l"), vec![TokenKind::IntLiteral(42)]);
-        assert_eq!(scan("42L"), vec![TokenKind::IntLiteral(42)]);
-        assert_eq!(scan("42ul"), vec![TokenKind::IntLiteral(42)]);
-        assert_eq!(scan("42UL"), vec![TokenKind::IntLiteral(42)]);
-        assert_eq!(scan("0xFFu"), vec![TokenKind::IntLiteral(255)]);
-        assert_eq!(scan("0xFFUL"), vec![TokenKind::IntLiteral(255)]);
-        assert_eq!(scan("0755L"), vec![TokenKind::IntLiteral(493)]);
+        // Um token só, que guarda o tipo dado pelo sufixo.
+        let typed = |value, unsigned, long| {
+            vec![TokenKind::TypedIntLiteral {
+                value,
+                unsigned,
+                long,
+            }]
+        };
+        assert_eq!(scan("42u"), typed(42, true, false));
+        assert_eq!(scan("42U"), typed(42, true, false));
+        assert_eq!(scan("42l"), typed(42, false, true));
+        assert_eq!(scan("42L"), typed(42, false, true));
+        assert_eq!(scan("42ul"), typed(42, true, true));
+        assert_eq!(scan("42UL"), typed(42, true, true));
+        assert_eq!(scan("0xFFu"), typed(255, true, false));
+        assert_eq!(scan("0xFFUL"), typed(255, true, true));
+        assert_eq!(scan("0755L"), typed(493, false, true));
+    }
+
+    #[test]
+    fn lex_integer_literal_takes_the_first_type_that_fits() {
+        // C11 6.4.4.1: decimal sem sufixo nunca vira unsigned; hexadecimal pode.
+        let typed = |value, unsigned, long| {
+            vec![TokenKind::TypedIntLiteral {
+                value,
+                unsigned,
+                long,
+            }]
+        };
+        assert_eq!(scan("2147483647"), vec![TokenKind::IntLiteral(2147483647)]);
+        // Sem sufixo, a análise semântica vê que o valor pede `long`.
+        assert_eq!(scan("2147483648"), vec![TokenKind::IntLiteral(2147483648)]);
+        assert_eq!(scan("0x80000000"), typed(2147483648, true, false));
     }
 
     #[test]
@@ -90,13 +113,13 @@ mod tests {
 
     #[test]
     fn lex_float_literals_with_suffix_single_token() {
-        // Deve emitir exatamente um token FloatLiteral, sem tokens extras
-        assert_eq!(scan("3.14f"), vec![TokenKind::FloatLiteral(3.14)]);
-        assert_eq!(scan("3.14F"), vec![TokenKind::FloatLiteral(3.14)]);
+        // Um token só; `f` faz do literal um float
+        assert_eq!(scan("3.14f"), vec![TokenKind::SingleLiteral(3.14)]);
+        assert_eq!(scan("3.14F"), vec![TokenKind::SingleLiteral(3.14)]);
         assert_eq!(scan("3.14l"), vec![TokenKind::FloatLiteral(3.14)]);
         assert_eq!(scan("3.14L"), vec![TokenKind::FloatLiteral(3.14)]);
         assert_eq!(scan("1e10L"), vec![TokenKind::FloatLiteral(1e10)]);
-        assert_eq!(scan("2.5e-3f"), vec![TokenKind::FloatLiteral(2.5e-3)]);
+        assert_eq!(scan("2.5e-3f"), vec![TokenKind::SingleLiteral(2.5e-3)]);
     }
 
     #[test]
@@ -210,9 +233,35 @@ mod tests {
     }
 
     #[test]
-    fn preprocessor_directives_are_skipped() {
-        let kinds = scan("#include <stdio.h>\n#define MAX 10\n42");
-        assert_eq!(kinds, vec![TokenKind::IntLiteral(42)]);
+    fn unused_define_emits_nothing() {
+        assert_eq!(scan("#define MAX 10\n42"), vec![TokenKind::IntLiteral(42)]);
+    }
+
+    #[test]
+    fn macros_are_expanded() {
+        let plain = scan("((1 + 2) * (1 + 2)) + 7");
+        let macros = "#define N 7\n#define SQ(x) ((x) * (x))\nSQ(1 + 2) + N";
+        assert_eq!(scan(macros), plain);
+        // Só troca o nome inteiro, e uma macro não se expande dentro de si mesma.
+        assert_eq!(
+            scan("#define N N\nN NN"),
+            vec![
+                TokenKind::Identifier("N".into()),
+                TokenKind::Identifier("NN".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn conditional_directives_are_reported_not_ignored() {
+        let (_, scanner) = scan_full("#ifdef DEBUG\nint x;\n#endif");
+        assert!(!scanner.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn lex_compound_operators_with_one_character_prefix() {
+        assert_eq!(scan("%="), vec![TokenKind::PercentEqual]);
+        assert_eq!(scan("^="), vec![TokenKind::CaretEqual]);
     }
 
     // --- Operadores compostos ---

@@ -1,6 +1,8 @@
+//! Alocação de registradores por varredura linear (linear scan).
+
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Register {
     Rax,
     Rbx,
@@ -19,191 +21,135 @@ pub enum Register {
 }
 
 impl Register {
-    // Função de conversão do enum em string que vai para um arquivo assembly
-    pub fn to_asm_string(&self) -> String {
-        match self {
-            Register::Rax => "rax".to_string(),
-            Register::Rbx => "rbx".to_string(),
-            Register::Rcx => "rcx".to_string(),
-            Register::Rdx => "rdx".to_string(),
-            Register::R8 => "r8".to_string(),
-            Register::R9 => "r9".to_string(),
-            Register::R10 => "r10".to_string(),
-            Register::R11 => "r11".to_string(),
-            Register::R12 => "r12".to_string(),
-            Register::R13 => "r13".to_string(),
-            Register::R14 => "r14".to_string(),
-            Register::R15 => "r15".to_string(),
-            Register::Rsi => "rsi".to_string(),
-            Register::Rdi => "rdi".to_string(),
+    /// Nome no assembly para uma largura de 1, 2, 4 ou 8 bytes.
+    pub fn name(self, size: i64) -> &'static str {
+        let [quad, long, word, byte] = match self {
+            Register::Rax => ["%rax", "%eax", "%ax", "%al"],
+            Register::Rbx => ["%rbx", "%ebx", "%bx", "%bl"],
+            Register::Rcx => ["%rcx", "%ecx", "%cx", "%cl"],
+            Register::Rdx => ["%rdx", "%edx", "%dx", "%dl"],
+            Register::Rsi => ["%rsi", "%esi", "%si", "%sil"],
+            Register::Rdi => ["%rdi", "%edi", "%di", "%dil"],
+            Register::R8 => ["%r8", "%r8d", "%r8w", "%r8b"],
+            Register::R9 => ["%r9", "%r9d", "%r9w", "%r9b"],
+            Register::R10 => ["%r10", "%r10d", "%r10w", "%r10b"],
+            Register::R11 => ["%r11", "%r11d", "%r11w", "%r11b"],
+            Register::R12 => ["%r12", "%r12d", "%r12w", "%r12b"],
+            Register::R13 => ["%r13", "%r13d", "%r13w", "%r13b"],
+            Register::R14 => ["%r14", "%r14d", "%r14w", "%r14b"],
+            Register::R15 => ["%r15", "%r15d", "%r15w", "%r15b"],
+        };
+        match size {
+            1 => byte,
+            2 => word,
+            4 => long,
+            _ => quad,
         }
     }
 }
 
-// Lista de reg livres
-pub struct RegisterPool {
-    available: Vec<Register>,
-}
-
-impl Default for RegisterPool {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RegisterPool {
-    // Inicializa o pool com os registradores que foram definidos acima para o compilador
-    pub fn new() -> Self {
-        Self {
-            // Inicialmente um teste com 4 registradores
-            available: vec![Register::Rax, Register::Rbx, Register::Rcx, Register::Rdx],
-        }
-    }
-
-    // Check-in
-    pub fn allocate(&mut self) -> Option<Register> {
-        self.available.pop() // Tira o reg da lista de disponível e retorna
-    }
-
-    //Check-out
-    pub fn release(&mut self, reg: Register) {
-        self.available.push(reg); // Volta para lista de disponíveis
-    }
-}
-
-// LiveInterval
 pub type TempId = usize;
 
+/// Trecho do programa em que um valor precisa existir, do início ao fim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveInterval {
-    pub temp: TempId, //(t0, t1,t2)
+    pub temp: TempId,
     pub start: usize,
     pub end: usize,
 }
 
-//alocador
-pub struct LinearScan {
-    pool: RegisterPool,
-    active: Vec<LiveInterval>, // quem está ocupando o reg
-
-    pub reg_map: HashMap<TempId, Register>, // o temporário X tá no Reg Y
-    pub stack_map: HashMap<TempId, usize>, // o temporário X sofreu Spill e  tá no frama de pilha com offset Y
-
-    next_stack_offset: usize, // controla onde colocar o proximo mano na stack
+/// Percorre os intervalos em ordem, dando um registrador livre a cada um. Sem
+/// registrador livre, alguém vai para a pilha: quem tem o menor peso ou, com
+/// pesos iguais, quem ainda vive por mais tempo.
+pub struct LinearScan<R = Register> {
+    free: Vec<R>,
+    active: Vec<LiveInterval>,
+    weights: HashMap<TempId, u64>,
+    pub reg_map: HashMap<TempId, R>,
+    pub stack_map: HashMap<TempId, usize>,
+    next_stack_offset: usize,
 }
 
-impl Default for LinearScan {
+impl Default for LinearScan<Register> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-// abre o local dos reg disponíveis e gerencia
-impl LinearScan {
+impl LinearScan<Register> {
     pub fn new() -> Self {
+        Self::with_registers(vec![
+            Register::Rax,
+            Register::Rbx,
+            Register::Rcx,
+            Register::Rdx,
+        ])
+    }
+}
+
+impl<R: Copy> LinearScan<R> {
+    pub fn with_registers(registers: Vec<R>) -> Self {
         Self {
-            pool: RegisterPool::new(),
+            free: registers,
             active: Vec::new(),
+            weights: HashMap::new(),
             reg_map: HashMap::new(),
             stack_map: HashMap::new(),
             next_stack_offset: 8,
         }
     }
 
-    fn expire_old_intervals(&mut self, current_start: usize) {
-        let mut i = 0;
-        while i < self.active.len() {
-            // verifica se a linha atual passou do intervalo recebido
-            if self.active[i].end < current_start {
-                let dead = self.active.remove(i);
-
-                // procura no HashMap o registrador dado para o temp morto
-                if let Some(reg) = self.reg_map.get(&dead.temp) {
-                    self.pool.release(reg.clone());
-                    println!(
-                        "[Linha {}] Temporário t{} morreu. Registrador {:?} reciclado.",
-                        current_start, dead.temp, reg
-                    );
-                }
-            } else {
-                i += 1;
-            }
-        }
+    /// Peso de cada valor: quantas leituras e escritas ele tem, contando mais as
+    /// que estão dentro de laços.
+    pub fn with_weights(mut self, weights: HashMap<TempId, u64>) -> Self {
+        self.weights = weights;
+        self
     }
 
     pub fn allocate_register(&mut self, mut intervals: Vec<LiveInterval>) {
-        //ordena cronologicamente
-        intervals.sort_by_key(|i| i.start);
-
-        for i in intervals {
-            //limpa quem já is dead
-            self.expire_old_intervals(i.start);
-
-            match self.pool.allocate() {
-                Some(reg) => {
-                    println!(
-                        "[Linha {}] Temporário t{} ganhou o registro {:?}",
-                        i.start, i.temp, reg
-                    );
-
-                    //atualiza o mapa de reg
-                    self.reg_map.insert(i.temp, reg);
-
-                    //guarda o intevalo
-                    self.active.push(i.clone());
-
-                    //quem morre vai pro inicio
-                    self.active.sort_by_key(|act| act.end);
+        intervals.sort_by_key(|i| (i.start, i.temp));
+        for interval in intervals {
+            self.expire_before(interval.start);
+            match self.free.pop() {
+                Some(register) => {
+                    self.reg_map.insert(interval.temp, register);
+                    self.active.push(interval);
                 }
-                None => {
-                    // ta lotado
-                    self.spill_at_interval(i);
-                }
+                None => self.spill_for(interval),
             }
         }
     }
 
-    // gerencia o Spill enviando a variável com vida mais longa para a Stack
-    fn spill_at_interval(&mut self, i: LiveInterval) {
-        // self.active está ordanado pelo end (menor intevalo mais proximo do inicio)
-        if let Some(candidate) = self.active.last().cloned() {
-            if candidate.end > i.end {
-                // caso 1: o candidato ativo vive mais que o novo intervalo 'i'
-
-                if let Some(reg) = self.reg_map.remove(&candidate.temp) {
-                    println!(
-                        "[Spill] Roubando registrador {:?} do t{} e passando para t{}",
-                        reg, candidate.temp, i.temp
-                    );
-
-                    // t_atual 'i' assume o registrador roubado
-                    self.reg_map.insert(i.temp, reg);
-
-                    // envia o antigo para a stack
-                    self.stack_map
-                        .insert(candidate.temp, self.next_stack_offset);
-                    self.next_stack_offset += 8;
-
-                    // remove o antigo da lista
-                    self.active.pop();
-
-                    //adiciona o novo intervalo
-                    self.active.push(i);
-                    self.active.sort_by_key(|act| act.end);
-                }
-            } else {
-                //Caso 2: o prório intervalo novo 'i' vive masi que todos
-                println!(
-                    "[Spill] O prórpio t{} tem vida muito longa. Enviando direto para a Stack.",
-                    i.temp
-                );
-                self.stack_map.insert(i.temp, self.next_stack_offset);
-                self.next_stack_offset += 8;
+    fn expire_before(&mut self, start: usize) {
+        let reg_map = &self.reg_map;
+        let free = &mut self.free;
+        self.active.retain(|old| {
+            let alive = old.end >= start;
+            if !alive {
+                free.extend(reg_map.get(&old.temp).copied());
             }
-        } else {
-            //Se o active estiver vaiza
-            self.stack_map.insert(i.temp, self.next_stack_offset);
-            self.next_stack_offset += 8;
+            alive
+        });
+    }
+
+    fn spill_for(&mut self, interval: LiveInterval) {
+        let cost = |i: &LiveInterval| {
+            let weight = self.weights.get(&i.temp).copied().unwrap_or(0);
+            (weight, std::cmp::Reverse(i.end))
+        };
+        let cheapest = (0..self.active.len()).min_by_key(|index| cost(&self.active[*index]));
+        let victim = match cheapest {
+            Some(index) if cost(&self.active[index]) < cost(&interval) => {
+                std::mem::replace(&mut self.active[index], interval.clone())
+            }
+            _ => interval.clone(),
+        };
+        if victim.temp != interval.temp {
+            if let Some(register) = self.reg_map.remove(&victim.temp) {
+                self.reg_map.insert(interval.temp, register);
+            }
         }
+        self.stack_map.insert(victim.temp, self.next_stack_offset);
+        self.next_stack_offset += 8;
     }
 }

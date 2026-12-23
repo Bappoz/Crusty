@@ -21,6 +21,8 @@ pub fn infix_binding_power(op: &TokenKind) -> Option<(u8, u8, bool)> {
         | TokenKind::CaretEqual
         | TokenKind::LessLessEqual
         | TokenKind::GreaterGreaterEqual => (1, 1, false),
+        // Ternário: associa à direita e fica entre a atribuição e o `||`.
+        TokenKind::Question => (1, 1, true),
         TokenKind::OrOr => (2, 3, false),
         TokenKind::AndAnd => (4, 5, false),
         TokenKind::Pipe => (6, 7, false),
@@ -43,6 +45,7 @@ pub fn prefix_binding_power(op: &TokenKind) -> Option<u8> {
     match op {
         TokenKind::Bang
         | TokenKind::Tilde
+        | TokenKind::Plus
         | TokenKind::Minus
         | TokenKind::PlusPlus
         | TokenKind::MinusMinus

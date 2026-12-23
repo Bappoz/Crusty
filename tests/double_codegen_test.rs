@@ -2,11 +2,6 @@
 //!
 //! Escopo coberto, conforme delimitado na issue: literais `double`,
 //! variaveis locais, aritmetica basica (`+ - * /`), comparacoes e `return`.
-//! Argumentos/parametros e retorno de `double` por uma funcao chamada pelo
-//! proprio codegen (em vez de por um `main` escrito a mao) permanecem fora
-//! de escopo, pois exigiriam estender `codegen/last/abi.rs` para cobrir
-//! `xmm0..xmm7` na convencao de chamada — deixado para uma proxima etapa.
-//!
 //! Como nem toda expressao com `double` pode ser verificada via exit code
 //! (o valor de retorno de um processo e sempre truncado a um inteiro de 8
 //! bits), os testes usam duas estrategias:
@@ -326,7 +321,7 @@ fn double_codegen_emits_xmm_instructions() {
         "esperada soma de double via addsd no assembly gerado:\n{asm}"
     );
     assert!(
-        asm.contains(".double"),
-        "esperada diretiva .double para os literais double na .rodata:\n{asm}"
+        asm.contains(".rodata") && asm.contains(&format!("{:#x}", 1.5f64.to_bits())),
+        "esperados os bits exatos dos literais double na .rodata:\n{asm}"
     );
 }

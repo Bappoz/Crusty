@@ -438,6 +438,7 @@ mod tests {
         let mut analyser = SemanticAnalyser::with_builtins(BuiltinsLibs {
             stdbool: false,
             stdio: true,
+            ..Default::default()
         });
         analyser.analyse_program(&prog);
 
@@ -1024,28 +1025,32 @@ mod tests {
         assert!(matches!(ty.ty, Type::Int));
     }
 
-    #[test]
-    fn ternary_pointer_int_without_constant_folding_emits_error() {
-        // Sem análise de valor constante (constant folding), o analisador
-        // não distingue `0` (null pointer) de `10` (inteiro arbitrário).
-        // Por isso, `char* : int` é sempre rejeitado neste nível semântico.
+    /// `cond ? "a" : value`
+    fn ternary_string_or(value: i64) -> Vec<CompilerError> {
         let mut analyser = SemanticAnalyser::new();
         analyser.sym.enter_scope();
         let expr = Expr::Ternary(
             Box::new(int_lit(1)),
             Box::new(Expr::Literal(Literal::String("a".into()), span())),
-            Box::new(int_lit(0)),
+            Box::new(int_lit(value)),
             span(),
         );
         analyser.analyse_expr(&expr);
-        assert!(
-            analyser.diagnostics.iter().any(|e| matches!(
-                e,
-                crate::common::errors::types::CompilerError::Semantic(se)
-                    if matches!(&se.kind, SemanticErrorKind::TypeMismatch { .. })
-            )),
-            "char*:int deve emitir TypeMismatch sem constant folding"
-        );
+        analyser.diagnostics
+    }
+
+    #[test]
+    fn ternary_pointer_and_nonzero_int_emits_error() {
+        assert!(ternary_string_or(10).iter().any(|e| matches!(
+            e,
+            CompilerError::Semantic(se)
+                if matches!(&se.kind, SemanticErrorKind::TypeMismatch { .. })
+        )));
+    }
+
+    #[test]
+    fn ternary_pointer_and_null_constant_is_valid() {
+        assert!(ternary_string_or(0).is_empty());
     }
 
     // ── Protótipos de função (forward declarations) ───────────────────────────

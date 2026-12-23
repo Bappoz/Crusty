@@ -1,213 +1,300 @@
-//! Gerenciamento do stack frame de uma funcao para o backend x86-64.
+//! Onde cada valor de uma função mora: registrador ou frame.
 //!
-//! O backend atual usa uma estrategia ingenua porem correta: cada temp e
-//! variavel da TAC recebe um slot proprio de 8 bytes na stack. Nao ha
-//! alocacao de registradores (spill universal), o que simplifica a selecao de
-//! instrucoes e mantem a correcao enquanto o alocador (`reg_alloc`) nao esta
-//! integrado ao pipeline de TAC.
-//!
-//! Layout do frame (referenciado a partir de `%rbp`):
+//! Layout do frame, a partir de `%rbp`:
 //!
 //! ```text
-//!   alto  +-----------+
-//!         | arg stack |  argumentos do chamador (acima de rbp)
-//!         | ret addr  |
-//!         | saved rbp | <- %rbp
-//!    -8   | slot 0    |   primeira var/temp local
-//!   -16   | slot 1    |
-//!         | ...       |
-//!   baixo +-----------+ <- %rsp  (apos `subq $frame_size, %rsp`)
+//!   alto  +-------------+
+//!         | arg stack   |  argumentos que não couberam em registradores
+//!         | ret addr    |
+//!         | saved rbp   | <- %rbp
+//!         | callee-saved|  registradores a devolver intactos
+//!         | variáveis   |  arrays, structs e o que tem endereço
+//!         | derramados  |  valores sem registrador, 8 bytes cada
+//!   baixo +-------------+ <- %rsp, múltiplo de 16
 //! ```
 //!
-//! O tamanho do frame e sempre alinhado em 16 bytes para manter o alinhamento
-//! exigido pelo System V AMD64 ABI no ponto de `call`.
+//! `%rax`, `%rcx`, `%rdx`, `%r11`, `%xmm0` e `%xmm1` nunca são alocados: são o
+//! rascunho da seleção de instruções.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::ir::tac::Operand;
+use crate::codegen::inter::flow::{live_out, number_registers, step_backwards, VReg};
+use crate::codegen::reg_alloc::{LinearScan, LiveInterval, Register};
+use crate::ir::cfg::build_cfg;
+use crate::ir::tac::{Operand, TacFunction, TacInstr, Ty};
+use crate::ir::types::align_up;
 
-/// Chave que identifica unicamente um valor residente no frame.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum SlotKey {
-    Temp(u32),
-    Var(String),
+/// Preservados pela função chamada: servem para o que atravessa uma chamada.
+const CALLEE_SAVED: [Register; 5] = [
+    Register::R15,
+    Register::R14,
+    Register::R13,
+    Register::R12,
+    Register::Rbx,
+];
+
+/// Livres para usar, mas qualquer chamada pode destruí-los.
+const CALLER_SAVED: [Register; 5] = [
+    Register::R10,
+    Register::R9,
+    Register::R8,
+    Register::Rdi,
+    Register::Rsi,
+];
+
+/// Os oito `xmm` que não trazem argumentos. Nenhum sobrevive a uma chamada.
+const FLOAT_REGISTERS: std::ops::Range<u8> = 8..16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Location {
+    Int(Register),
+    Float(u8),
+    /// Deslocamento a partir de `%rbp`.
+    Stack(i64),
 }
 
-impl SlotKey {
-    /// Mapeia um `Operand` para sua chave de slot. Constantes nao tem slot
-    /// (sao emitidas como imediato) e retornam `None`. `Deref` nao tem slot
-    /// proprio: o slot relevante e o do ponteiro que ele indireciona.
-    pub fn from_operand(op: &Operand) -> Option<Self> {
-        match op {
-            Operand::Temp(temp) => Some(Self::Temp(temp.0)),
-            Operand::Var(name) => Some(Self::Var(name.clone())),
-            Operand::Global(_) | Operand::Const(_) => None,
-            Operand::Deref(inner) => Self::from_operand(inner),
-        }
-    }
-}
-
-/// Stack frame de uma unica funcao.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Frame {
-    /// Mapeia cada chave de slot para seu offset relativo a `%rbp`.
-    offsets: HashMap<SlotKey, i64>,
-    /// Proximo offset negativo a ser usado para um novo slot local.
-    next_local_offset: i64,
-}
-
-impl Default for Frame {
-    fn default() -> Self {
-        Self::new()
-    }
+    locations: HashMap<VReg, Location>,
+    slots: HashMap<String, i64>,
+    /// Registradores a salvar na entrada, com o lugar de cada um.
+    pub saved: Vec<(Register, i64)>,
+    pub size: i64,
 }
 
 impl Frame {
-    /// Cria um frame vazio. O primeiro slot local alocado comeca em `-8`
-    /// (ou em `-tamanho`, arredondado para 8, se maior que 8 bytes).
-    pub fn new() -> Self {
-        Self {
-            offsets: HashMap::new(),
-            next_local_offset: 0,
+    /// Com `registers` desligado, todo valor vai para a pilha.
+    pub fn build(func: &TacFunction, registers: bool) -> Self {
+        let index = number_registers(func);
+        let mut frame = Frame::default();
+        if registers {
+            frame.assign_registers(func, &index);
         }
-    }
 
-    /// Aloca (se ainda nao existir) e retorna o offset de `key`, reservando
-    /// exatamente um slot de 8 bytes. Equivalente a
-    /// `allocate_local_sized(key, 8)` — usado por temporarios e variaveis
-    /// escalares/ponteiro, que sempre cabem em 8 bytes neste backend.
-    pub fn allocate_local(&mut self, key: SlotKey) -> i64 {
-        self.allocate_local_sized(key, 8)
-    }
-
-    /// Aloca (se ainda nao existir) um bloco contiguo de `size` bytes
-    /// (arredondado para multiplo de 8) e retorna o offset do seu primeiro
-    /// byte (o endereco mais baixo do bloco). Usado para variaveis cujo
-    /// valor nao cabe em 8 bytes, como structs: campos sao acessados como
-    /// `offset_of(var) + offset_do_campo`.
-    ///
-    /// Aloca sempre decrementando primeiro o cursor de offset, depois
-    /// atribuindo: isso preserva a sequencia historica de offsets
-    /// (-8, -16, -24, ...) para alocacoes de 8 bytes, e generaliza de forma
-    /// continua para blocos maiores.
-    pub fn allocate_local_sized(&mut self, key: SlotKey, size: i64) -> i64 {
-        if let Some(&offset) = self.offsets.get(&key) {
-            return offset;
+        let used: BTreeSet<&str> = frame
+            .locations
+            .values()
+            .filter_map(|location| match location {
+                Location::Int(register) => Some(register.name(8)),
+                _ => None,
+            })
+            .collect();
+        let mut top = 0;
+        for register in CALLEE_SAVED {
+            if used.contains(register.name(8)) {
+                top += 8;
+                frame.saved.push((register, -top));
+            }
         }
-        let aligned_size = align_up(size.max(1), 8);
-        self.next_local_offset -= aligned_size;
-        let offset = self.next_local_offset;
-        self.offsets.insert(key, offset);
-        offset
+        for (name, slot) in &func.slots {
+            top = align_up(top + slot.size.max(1), slot.align.max(1));
+            frame.slots.insert(name.clone(), -top);
+        }
+        top = align_up(top, 8);
+        let mut spilled: Vec<(usize, VReg)> = index
+            .into_iter()
+            .filter(|(reg, _)| !frame.locations.contains_key(reg))
+            .map(|(reg, id)| (id, reg))
+            .collect();
+        spilled.sort();
+        for (_, reg) in spilled {
+            top += 8;
+            frame.locations.insert(reg, Location::Stack(-top));
+        }
+        frame.size = align_up(top, 16);
+        frame
     }
 
-    /// Fixa um offset explicito para `key` (usado para argumentos recebidos
-    /// via stack do chamador, que vivem em offsets positivos).
-    pub fn set_offset(&mut self, key: SlotKey, offset: i64) {
-        self.offsets.insert(key, offset);
+    pub fn slot(&self, name: &str) -> Option<i64> {
+        self.slots.get(name).copied()
     }
 
-    /// Retorna o offset de `key`, se existir.
-    pub fn offset_of(&self, key: &SlotKey) -> Option<i64> {
-        self.offsets.get(key).copied()
+    pub fn location(&self, operand: &Operand) -> Option<Location> {
+        VReg::of(operand).and_then(|reg| self.locations.get(&reg).copied())
     }
 
-    /// Numero de slots locais alocados (offsets negativos).
-    pub fn local_slot_count(&self) -> usize {
-        self.offsets.values().filter(|&&off| off < 0).count()
-    }
+    fn assign_registers(&mut self, func: &TacFunction, index: &HashMap<VReg, usize>) {
+        let ranges = Ranges::compute(func, index);
+        let interval = |id: usize| {
+            ranges.span[id].map(|(start, end)| LiveInterval {
+                temp: id,
+                start,
+                end,
+            })
+        };
+        let scan = |ids: Vec<usize>, registers: Vec<Register>| {
+            let mut scan = LinearScan::with_registers(registers).with_weights(ranges.weights());
+            scan.allocate_register(ids.into_iter().filter_map(interval).collect());
+            scan
+        };
 
-    /// Tamanho total do frame em bytes, alinhado em 16.
-    ///
-    /// Retorna 0 quando nao ha slots locais (funcao "leaf" sem frame).
-    /// Calculado a partir do cursor de alocacao (`next_local_offset`), e
-    /// nao de `local_slot_count() * 8`: blocos maiores que 8 bytes (ex.:
-    /// structs via `allocate_local_sized`) ocupam mais de um "slot" de
-    /// contabilidade, mas devem ser contados pelo numero real de bytes.
-    pub fn frame_size(&self) -> i64 {
-        align_up(-self.next_local_offset, 16)
+        // Primeiro quem não atravessa chamadas; quem sobrar disputa os
+        // preservados com quem atravessa.
+        let (mut durable, brief): (Vec<usize>, Vec<usize>) = (0..index.len())
+            .filter(|id| !ranges.floats.contains(id))
+            .partition(|id| ranges.pinned.contains(id));
+        let brief = scan(brief, CALLER_SAVED.to_vec());
+        durable.extend(brief.stack_map.keys());
+        let durable = scan(durable, CALLEE_SAVED.to_vec());
+
+        let mut floats =
+            LinearScan::with_registers(FLOAT_REGISTERS.collect()).with_weights(ranges.weights());
+        floats.allocate_register(
+            (0..index.len())
+                .filter(|id| ranges.floats.contains(id) && !ranges.crossing.contains(id))
+                .filter_map(interval)
+                .collect(),
+        );
+
+        for (reg, id) in index {
+            let location = brief
+                .reg_map
+                .get(id)
+                .or(durable.reg_map.get(id))
+                .map(|register| Location::Int(*register))
+                .or(floats.reg_map.get(id).map(|xmm| Location::Float(*xmm)));
+            if let Some(location) = location {
+                self.locations.insert(reg.clone(), location);
+            }
+        }
     }
 }
 
-fn align_up(value: i64, alignment: i64) -> i64 {
-    debug_assert!(alignment > 0);
-    (value + alignment - 1) / alignment * alignment
+/// O que o alocador precisa saber de cada registrador virtual.
+struct Ranges {
+    span: Vec<Option<(usize, usize)>>,
+    weight: Vec<u64>,
+    floats: HashSet<usize>,
+    /// Vivos durante uma chamada, inclusive como argumento dela.
+    crossing: HashSet<usize>,
+    /// `crossing` mais os parâmetros, que chegam nos registradores voláteis.
+    pinned: HashSet<usize>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ir::tac::TempId;
-
-    #[test]
-    fn allocate_local_assigns_distinct_negative_offsets() {
-        let mut frame = Frame::new();
-        let a = frame.allocate_local(SlotKey::Var("x".to_string()));
-        let b = frame.allocate_local(SlotKey::Temp(TempId(0).0));
-
-        assert_eq!(a, -8);
-        assert_eq!(b, -16);
+impl Ranges {
+    fn weights(&self) -> HashMap<usize, u64> {
+        self.weight.iter().copied().enumerate().collect()
     }
 
-    #[test]
-    fn allocate_local_is_idempotent() {
-        let mut frame = Frame::new();
-        let key = SlotKey::Var("x".to_string());
+    /// Cada instrução ocupa duas posições: lê na par e escreve na ímpar. Assim o
+    /// destino pode reaproveitar o registrador de um operando que morre ali.
+    fn compute(func: &TacFunction, index: &HashMap<VReg, usize>) -> Self {
+        let mut ranges = Ranges {
+            span: vec![None; index.len()],
+            weight: vec![0; index.len()],
+            floats: HashSet::new(),
+            crossing: HashSet::new(),
+            pinned: HashSet::new(),
+        };
+        for (name, ty) in func.params.iter().zip(&func.param_tys) {
+            let id = index[&VReg::Var(name.clone())];
+            ranges.extend(id, 1);
+            ranges.pinned.insert(id);
+            if ty.is_float() {
+                ranges.floats.insert(id);
+            }
+        }
 
-        let first = frame.allocate_local(key.clone());
-        let second = frame.allocate_local(key);
+        let cfg = build_cfg(func);
+        let depth = loop_depths(func);
+        let mut calls = Vec::new();
+        let mut position = 0;
+        for (block, out) in cfg.blocks.iter().zip(live_out(&cfg, index)) {
+            let first = position;
+            let last = first + block.instrs.len();
+            for id in out.iter().take_while(|id| *id < index.len()) {
+                ranges.extend(id, 2 * last + 1);
+            }
+            let mut live = out;
+            for (offset, instr) in block.instrs.iter().enumerate().rev() {
+                let at = first + offset;
+                let read = 2 * at + 2;
+                let cost = 10u64.pow(depth[at].min(6));
+                if let Some(id) = instr.def().as_ref().and_then(VReg::of).map(|r| index[&r]) {
+                    ranges.extend(id, read + 1);
+                    ranges.weight[id] += cost;
+                    if defines_float(instr) {
+                        ranges.floats.insert(id);
+                    }
+                }
+                for id in instr
+                    .uses()
+                    .into_iter()
+                    .filter_map(VReg::of)
+                    .map(|r| index[&r])
+                {
+                    ranges.extend(id, read);
+                    ranges.weight[id] += cost;
+                }
+                if matches!(
+                    instr,
+                    TacInstr::Call { .. } | TacInstr::CopyBlock { .. } | TacInstr::ZeroBlock { .. }
+                ) {
+                    calls.push(read);
+                }
+                step_backwards(instr, index, &mut live, None);
+            }
+            for id in live.iter().take_while(|id| *id < index.len()) {
+                ranges.extend(id, 2 * first + 1);
+            }
+            position = last;
+        }
 
-        assert_eq!(first, second);
-        assert_eq!(frame.local_slot_count(), 1);
+        for (id, span) in ranges.span.iter().enumerate() {
+            if let Some((start, end)) = span {
+                if calls.iter().any(|call| start < call && call <= end) {
+                    ranges.crossing.insert(id);
+                }
+            }
+        }
+        ranges.pinned.extend(ranges.crossing.iter().copied());
+        ranges
     }
 
-    #[test]
-    fn set_offset_for_stack_argument_is_positive() {
-        let mut frame = Frame::new();
-        frame.set_offset(SlotKey::Var("extra".to_string()), 16);
-
-        assert_eq!(
-            frame.offset_of(&SlotKey::Var("extra".to_string())),
-            Some(16)
-        );
+    fn extend(&mut self, id: usize, position: usize) {
+        let span = self.span[id].get_or_insert((position, position));
+        span.0 = span.0.min(position);
+        span.1 = span.1.max(position);
     }
+}
 
-    #[test]
-    fn frame_size_aligned_to_16() {
-        let mut frame = Frame::new();
-        // 1 slot -> 8 bytes crus -> alinhado para 16.
-        frame.allocate_local(SlotKey::Var("a".to_string()));
-        assert_eq!(frame.frame_size(), 16);
-
-        // 2 slots -> 16 bytes.
-        frame.allocate_local(SlotKey::Var("b".to_string()));
-        assert_eq!(frame.frame_size(), 16);
-
-        // 3 slots -> 24 bytes -> alinhado para 32.
-        frame.allocate_local(SlotKey::Var("c".to_string()));
-        assert_eq!(frame.frame_size(), 32);
+fn defines_float(instr: &TacInstr) -> bool {
+    match instr {
+        TacInstr::BinOp { op, ty, .. } => ty.is_float() && !crate::ir::eval::is_comparison(op),
+        TacInstr::UnOp { ty, .. } | TacInstr::Copy { ty, .. } | TacInstr::Load { ty, .. } => {
+            ty.is_float()
+        }
+        TacInstr::Cast { to, .. } => to.is_float(),
+        TacInstr::Call { ret, .. } => ret.is_some_and(Ty::is_float),
+        _ => false,
     }
+}
 
-    #[test]
-    fn empty_frame_has_zero_size() {
-        let frame = Frame::new();
-        assert_eq!(frame.frame_size(), 0);
-        assert_eq!(frame.local_slot_count(), 0);
+/// Profundidade de laço de cada instrução, estimada pelos desvios para trás.
+fn loop_depths(func: &TacFunction) -> Vec<u32> {
+    let mut labels = HashMap::new();
+    for (at, instr) in func.instrs.iter().enumerate() {
+        if let TacInstr::Label(label) = instr {
+            labels.insert(*label, at);
+        }
     }
-
-    #[test]
-    fn slot_key_from_operand_skips_constants() {
-        assert_eq!(
-            SlotKey::from_operand(&Operand::Temp(TempId(3))),
-            Some(SlotKey::Temp(3))
-        );
-        assert_eq!(
-            SlotKey::from_operand(&Operand::Var("y".to_string())),
-            Some(SlotKey::Var("y".to_string()))
-        );
-        assert_eq!(
-            SlotKey::from_operand(&Operand::Const(crate::ir::tac::ConstValue::Int(7))),
-            None
-        );
+    let mut depth = vec![0u32; func.instrs.len()];
+    let mut seen = HashSet::new();
+    for (at, instr) in func.instrs.iter().enumerate().rev() {
+        let targets = match instr {
+            TacInstr::Jump { label } => vec![label],
+            TacInstr::CondJump {
+                then_label,
+                else_label,
+                ..
+            } => vec![then_label, else_label],
+            _ => continue,
+        };
+        for start in targets.into_iter().filter_map(|label| labels.get(label)) {
+            if *start <= at && seen.insert(*start) {
+                depth[*start..=at].iter_mut().for_each(|d| *d += 1);
+            }
+        }
     }
+    depth
 }

@@ -31,11 +31,8 @@ impl LiteralsRules for Scanner {
                 }
             }
             // Converte "FF" para i64 na base 16
-            let value = i64::from_str_radix(&buf[2..], 16).unwrap_or(0);
-            while matches!(self.src.peek(), Some('u' | 'U' | 'l' | 'L')) {
-                buf.push(self.src.advance().unwrap());
-            }
-            return self.emit_at(TokenKind::IntLiteral(value), line, col);
+            let value = u64::from_str_radix(&buf[2..], 16).ok();
+            return self.emit_integer(value, &buf, false, line, col);
         }
 
         // -------------------------------------------------
@@ -71,11 +68,8 @@ impl LiteralsRules for Scanner {
                 }
             }
             // Converte na base 8 pulando o 0 inicial
-            let value = i64::from_str_radix(&buf[1..], 8).unwrap_or(0);
-            while matches!(self.src.peek(), Some('u' | 'U' | 'l' | 'L')) {
-                buf.push(self.src.advance().unwrap());
-            }
-            return self.emit_at(TokenKind::IntLiteral(value), line, col);
+            let value = u64::from_str_radix(&buf[1..], 8).ok();
+            return self.emit_integer(value, &buf, false, line, col);
         }
 
         // -------------------------------------------------
@@ -127,17 +121,21 @@ impl LiteralsRules for Scanner {
 
             // Parse da string completa para f64
             let value: f64 = buf.parse().unwrap_or(0.0);
-            while matches!(self.src.peek(), Some('f' | 'F' | 'l' | 'L')) {
-                buf.push(self.src.advance().unwrap());
+            let mut single = false;
+            while let Some(suffix @ ('f' | 'F' | 'l' | 'L')) = self.src.peek() {
+                single |= matches!(suffix, 'f' | 'F');
+                self.src.advance();
             }
-            self.emit_at(TokenKind::FloatLiteral(value), line, col);
+            let kind = if single {
+                TokenKind::SingleLiteral(value)
+            } else {
+                TokenKind::FloatLiteral(value)
+            };
+            self.emit_at(kind, line, col);
         } else {
             // Chechou tudo e é Inteiro
-            let value: i64 = buf.parse().unwrap_or(0);
-            while matches!(self.src.peek(), Some('u' | 'U' | 'l' | 'L')) {
-                buf.push(self.src.advance().unwrap());
-            }
-            self.emit_at(TokenKind::IntLiteral(value), line, col);
+            let value = buf.parse().ok();
+            self.emit_integer(value, &buf, true, line, col);
         }
     }
 
@@ -153,7 +151,7 @@ impl LiteralsRules for Scanner {
                 Some('\\') => {
                     col_end += 1;
                     if let Some(e) = self.src.advance() {
-                        value.push(resolve_escape(e).unwrap_or(e));
+                        value.push(self.lex_escape(e));
                         col_end += 1;
                     }
                 }
@@ -183,7 +181,7 @@ impl LiteralsRules for Scanner {
                 match self.src.advance() {
                     Some(e) => {
                         col_end += 1;
-                        resolve_escape(e).unwrap_or(e)
+                        self.lex_escape(e)
                     }
                     None => {
                         self.emit_unterminated_literal("char", line, col, col_end);
@@ -209,5 +207,86 @@ impl LiteralsRules for Scanner {
             Some(err) => self.emit_unknown(err, line, self.src.col() - 1),
             None => self.emit_unterminated_literal("char", line, col, col_end),
         }
+    }
+}
+
+impl Scanner {
+    /// Consome o sufixo e emite o literal com o tipo que o padrão C lhe dá: o
+    /// primeiro em que o valor cabe. Decimais sem `U` nunca viram sem sinal.
+    fn emit_integer(
+        &mut self,
+        value: Option<u64>,
+        text: &str,
+        decimal: bool,
+        line: usize,
+        col: usize,
+    ) {
+        let (mut unsigned, mut long) = (false, false);
+        while let Some(suffix @ ('u' | 'U' | 'l' | 'L')) = self.src.peek() {
+            unsigned |= matches!(suffix, 'u' | 'U');
+            long |= matches!(suffix, 'l' | 'L');
+            self.src.advance();
+        }
+
+        let fits = match value {
+            Some(v) => !(decimal && !unsigned && v > i64::MAX as u64),
+            None => false,
+        };
+        if !fits {
+            self.diagnostics.push(CompilerError::Lexical(LexicalError {
+                span: Span {
+                    line,
+                    end_line: line,
+                    column_start: col,
+                    column_end: col + text.len(),
+                },
+                kind: LexicalErrorKind::IntegerTooLarge(text.to_string()),
+            }));
+            return self.emit_at(TokenKind::IntLiteral(0), line, col);
+        }
+
+        let value = value.unwrap_or(0);
+        if !decimal && !unsigned {
+            unsigned = value > i64::MAX as u64
+                || (!long && value > i32::MAX as u64 && value <= u32::MAX as u64);
+        }
+        if unsigned {
+            long |= value > u32::MAX as u64;
+        }
+        let kind = if unsigned || long {
+            TokenKind::TypedIntLiteral {
+                value: value as i64,
+                unsigned,
+                long,
+            }
+        } else {
+            TokenKind::IntLiteral(value as i64)
+        };
+        self.emit_at(kind, line, col);
+    }
+
+    /// Resolve o escape cujo primeiro char (após a `\`) é `first`, inclusive
+    /// `\xHH` e octal de até três dígitos.
+    fn lex_escape(&mut self, first: char) -> char {
+        if first == 'x' {
+            let mut byte = 0u32;
+            while let Some(digit) = self.src.peek().and_then(|c| c.to_digit(16)) {
+                byte = (byte << 4 | digit) & 0xff;
+                self.src.advance();
+            }
+            return byte_to_char(byte as u8);
+        }
+        if let Some(digit) = first.to_digit(8) {
+            let mut byte = digit;
+            for _ in 0..2 {
+                let Some(digit) = self.src.peek().and_then(|c| c.to_digit(8)) else {
+                    break;
+                };
+                byte = (byte << 3 | digit) & 0xff;
+                self.src.advance();
+            }
+            return byte_to_char(byte as u8);
+        }
+        resolve_escape(first).unwrap_or(first)
     }
 }

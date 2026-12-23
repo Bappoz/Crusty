@@ -6,17 +6,15 @@ Pré-requisito: ambiente configurado conforme [INSTALL.md](INSTALL.md) (Rust + `
 
 ## Visão geral das suítes
 
-| Suíte | Localização | O que verifica | Testes |
-|---|---|---|---|
-| Testes unitários da lib | `src/tests/*.rs` | Lexer, parser, analisador semântico, codegen, em isolamento | 295 |
-| Testes unitários do binário | `src/main.rs` (`#[cfg(test)]`) | Parsing de flags da CLI | 10 |
-| `tests/integration_test.rs` | Pipeline lexer→parser→semântico sobre arquivos `.c` reais (válidos e inválidos) | 16 |
-| `tests/codegen_smoke.rs` | TAC montado manualmente → assembly → `gcc` → execução, checando exit code | 5 |
-| `tests/exe_smoke_test.rs` | Código-fonte C real → pipeline completo → executável ELF → execução | 26 |
-| `tests/double_codegen_test.rs` | Codegen de `double`/XMM (assembly emitido e execução real, issue #172) | 7 |
-| `tests/licm_test.rs` | Otimização de loop-invariant code motion | 2 |
-
-Total atual: **361 testes**, todos passando em `developer`.
+| Suíte | O que verifica |
+|---|---|
+| `src/tests/*.rs` | Lexer, parser, analisador semântico, tradução para a TAC, cada otimização, interpretador e alocador, em isolamento |
+| `src/main.rs` (`#[cfg(test)]`) | Leitura das flags da linha de comando |
+| `tests/integration_test.rs` | Lexer → parser → semântico sobre arquivos `.c` reais, válidos e inválidos |
+| `tests/codegen_smoke.rs` | TAC montada à mão → assembly → `gcc` → execução |
+| `tests/exe_smoke_test.rs` | C real → executável → código de saída |
+| `tests/double_codegen_test.rs` | `double` em registradores XMM (issue #172) |
+| `tests/differential_test.rs` | O mesmo programa no Crusty e no gcc, em todos os níveis de otimização |
 
 ## Rodando tudo
 
@@ -45,7 +43,7 @@ cargo test analyzer_test         # integração léxico → sintático → semâ
 cargo test token                 # Token e TokenKind
 cargo test codegen_test          # geração de código (unitário)
 cargo test peephole_test         # otimizador de assembly (peephole)
-cargo test unmap_safe_test       # segurança de unmap/memmap do SourceFile
+cargo test lower_test            # tradução para a TAC, cada otimização e o interpretador
 ```
 
 Saída detalhada (não suprime `println!`/`eprintln!` dos testes):
@@ -57,7 +55,7 @@ cargo test -- --nocapture
 Rodar um único teste pelo nome exato:
 
 ```bash
-cargo test test_licm_loop_with_invariant
+cargo test invariant_expression_leaves_the_loop
 ```
 
 ## Testes com arquivos `.c` reais
@@ -84,6 +82,19 @@ cargo test --test double_codegen_test
 
 Se `gcc` não estiver disponível no `PATH`, esses testes são pulados (skip) automaticamente — verifique a saída de `cargo test -- --nocapture` por `gcc indisponivel: pulando teste de smoke` para confirmar.
 
+### `tests/differential_test.rs` — comparação com o gcc
+
+É o teste que mais encontra erros. Para cada programa, o gcc dá a resposta certa, e o Crusty precisa repetir a saída e o código de término em oito caminhos: executável e interpretador, de `-O0` a `-O3`.
+
+- `corpus_matches_gcc` usa os programas de `tests/programs/`. Para adicionar um caso, basta colocar um `.c` lá.
+- `random_programs_match_gcc` inventa programas C sem comportamento indefinido. O programa depende só da semente, então uma falha pode ser repetida.
+
+```bash
+cargo test --release --test differential_test                      # 40 programas aleatórios
+CRUSTY_FUZZ=2000 cargo test --release --test differential_test     # busca mais longa
+CRUSTY_SEED=123 CRUSTY_FUZZ=1 cargo test --test differential_test  # repete uma semente
+```
+
 ### Testando manualmente com os arquivos de `src/examples/`
 
 O diretório `src/examples/` contém programas `.c` de exemplo usados como referência/demonstração. Para testar manualmente o pipeline completo sobre um deles:
@@ -101,6 +112,8 @@ Para inspecionar estágios intermediários:
 ```bash
 cargo run -- src/examples/simple.c --dump-tokens     # tokens do lexer
 cargo run -- src/examples/simple.c --dump-ast        # AST
+cargo run -- src/examples/simple.c --dump-ir -O2     # código intermediário otimizado
+cargo run -- src/examples/hello_world.c --run        # executa sem gerar arquivo
 cargo run -- src/examples/simple.c --emit=asm -o /tmp/simple.s   # assembly x86-64 gerado
 ```
 
@@ -112,7 +125,7 @@ Exemplos disponíveis e seu status atual:
 | `simple.c` | Sim | |
 | `demo_presentation.c` | Sim | Demo usada na apresentação da disciplina |
 | `declarations.c` | Gera assembly, mas não tem `main` | Não é pensado para ser linkado/executado isoladamente |
-| `full_code1.c` | Não | Usa `float`, sem codegen ainda (`double` já é suportado, ver issue #172) |
+| `full_code1.c` | Sim | |
 | `operators.c` | Não — nem com `gcc` | Tem statements em escopo global, o que não é C válido (confirmado com `gcc -fsyntax-only`); não é um bug do compilador |
 
 ### Testando com seus próprios arquivos `.c`
@@ -141,5 +154,5 @@ Rode as quatro localmente antes de abrir um PR — é exatamente o que será ver
 
 ## Cobertura conhecida e limitações dos testes
 
-- `double` tem cobertura dedicada em `tests/double_codegen_test.rs` (issue #172). Não há testes automatizados para `float` em codegen, porque a feature ainda não existe no backend.
-- Os smoke tests de execução (`exe_smoke_test.rs`, `codegen_smoke.rs`, `double_codegen_test.rs`) dependem de Linux x86-64 + `gcc`; em outras plataformas eles são pulados, não falham.
+- O gerador de programas aleatórios não cobre structs passadas por valor, alocação dinâmica nem macros; esses casos ficam em `tests/programs/`.
+- Os smoke tests de execução (`exe_smoke_test.rs`, `codegen_smoke.rs`, `double_codegen_test.rs`, `differential_test.rs`) dependem de Linux x86-64 + `gcc`; em outras plataformas eles são pulados, não falham.

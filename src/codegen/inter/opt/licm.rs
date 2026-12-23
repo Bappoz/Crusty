@@ -1,6 +1,12 @@
-use super::OptPass;
-use crate::codegen::inter::{BasicBlock, Cfg, Instruction, Value};
+//! Tira do laço o que dá o mesmo resultado em toda volta.
+
 use std::collections::{HashMap, HashSet};
+
+use super::{each_function, OptPass};
+use crate::codegen::inter::flow::{count_defs, dominators, VReg};
+use crate::common::ast::expr::BinOp;
+use crate::ir::cfg::{build_cfg, Cfg};
+use crate::ir::tac::{ConstValue, LabelId, Operand, TacFunction, TacInstr, TacProgram};
 
 pub struct LoopInvariantCodeMotionPass;
 
@@ -9,339 +15,184 @@ impl OptPass for LoopInvariantCodeMotionPass {
         "loop-invariant-code-motion"
     }
 
-    fn run(&self, cfg: &mut Cfg) -> bool {
-        let predecessors = get_predecessors(cfg);
-        let dominators = self.compute_dominators(cfg, &predecessors);
-
-        let mut back_edges = Vec::new();
-        for (i, block) in cfg.blocks.iter().enumerate() {
-            for &succ in &block.successors {
-                if let Some(doms) = dominators.get(&i) {
-                    if doms.contains(&succ) {
-                        back_edges.push((succ, i)); // (header, tail)
-                    }
+    fn run(&self, program: &mut TacProgram) -> bool {
+        each_function(program, |func| {
+            let mut changed = false;
+            // Cada volta altera os blocos, então o grafo é refeito. O que sai de
+            // um laço interno pode sair do externo na volta seguinte.
+            for _ in 0..func.instrs.len() {
+                if !hoist_once(func) {
+                    break;
                 }
+                changed = true;
             }
-        }
-
-        for (header, tail) in back_edges {
-            let loop_body = self.get_loop_body(&predecessors, header, tail);
-            let invariants = self.compute_invariants(cfg, &loop_body, &dominators);
-
-            if !invariants.is_empty() {
-                // Collect invariant destinations
-                let invariants_set: HashSet<String> = invariants
-                    .iter()
-                    .filter_map(|inst| match inst {
-                        Instruction::Assign { dst, .. } | Instruction::Binary { dst, .. } => {
-                            Some(dst.clone())
-                        }
-                        _ => None,
-                    })
-                    .collect();
-
-                // 1. Remove the invariant instructions from the loop body blocks
-                for &block_id in &loop_body {
-                    cfg.blocks[block_id].instructions.retain(|inst| match inst {
-                        Instruction::Assign { dst, .. } | Instruction::Binary { dst, .. } => {
-                            !invariants_set.contains(dst)
-                        }
-                        _ => true,
-                    });
-                }
-
-                // 2. Create the preheader
-                let header_label = &cfg.blocks[header].label;
-                let preheader_label = format!("{}_preheader", header_label);
-                let mut preheader = BasicBlock::new(preheader_label);
-                preheader.instructions = invariants;
-                preheader.successors.push(header + 1);
-
-                // 3. Find outside predecessors
-                let outside_preds: Vec<usize> = predecessors[header]
-                    .iter()
-                    .copied()
-                    .filter(|pred| !loop_body.contains(pred))
-                    .collect();
-
-                // 4. Insert the preheader block at index `header`
-                cfg.blocks.insert(header, preheader);
-
-                // 5. Update successors in other blocks
-                for (i, b) in cfg.blocks.iter_mut().enumerate() {
-                    if i == header {
-                        continue;
-                    }
-                    for succ in &mut b.successors {
-                        if *succ >= header {
-                            *succ += 1;
-                        }
-                    }
-                }
-
-                // 6. Redirect outside predecessors
-                for pred in outside_preds {
-                    let new_pred_idx = if pred >= header { pred + 1 } else { pred };
-                    let pred_block = &mut cfg.blocks[new_pred_idx];
-                    for succ in &mut pred_block.successors {
-                        if *succ == header + 1 {
-                            *succ = header;
-                        }
-                    }
-                }
-
-                return true;
-            }
-        }
-
-        false
+            changed
+        })
     }
 }
 
-fn get_predecessors(cfg: &Cfg) -> Vec<Vec<usize>> {
-    let mut preds = vec![Vec::new(); cfg.blocks.len()];
-    for (i, block) in cfg.blocks.iter().enumerate() {
-        for &succ in &block.successors {
-            if succ < preds.len() {
-                preds[succ].push(i);
-            }
-        }
-    }
-    preds
+/// Um laço natural: a entrada, os blocos dele e quem volta para a entrada.
+struct Loop {
+    header: usize,
+    body: HashSet<usize>,
 }
 
-fn uses_variable(inst: &Instruction, name: &str) -> bool {
-    match inst {
-        Instruction::Assign { value, .. } => {
-            matches!(value, Value::Temp(n) if n == name)
+fn find_loops(cfg: &Cfg) -> Vec<Loop> {
+    let dom = dominators(cfg);
+    let mut loops: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for block in &cfg.blocks {
+        let from = block.id.0 as usize;
+        for header in block.succs.iter().map(|b| b.0 as usize) {
+            if !dom[from].contains(header) {
+                continue;
+            }
+            let body = loops
+                .entry(header)
+                .or_insert_with(|| HashSet::from([header]));
+            let mut pending = vec![from];
+            while let Some(node) = pending.pop() {
+                if body.insert(node) {
+                    pending.extend(cfg.blocks[node].preds.iter().map(|b| b.0 as usize));
+                }
+            }
         }
-        Instruction::Binary { lhs, rhs, .. } => {
-            matches!(lhs, Value::Temp(n) if n == name) || matches!(rhs, Value::Temp(n) if n == name)
-        }
-        Instruction::Nop => false,
     }
+    let mut loops: Vec<Loop> = loops
+        .into_iter()
+        .map(|(header, body)| Loop { header, body })
+        .collect();
+    // Os menores primeiro: de dentro para fora.
+    loops.sort_by_key(|l| (l.body.len(), l.header));
+    loops
 }
 
-impl LoopInvariantCodeMotionPass {
-    fn compute_dominators(
-        &self,
-        cfg: &Cfg,
-        predecessors: &[Vec<usize>],
-    ) -> HashMap<usize, HashSet<usize>> {
-        let mut dominators: HashMap<usize, HashSet<usize>> = HashMap::new();
-        let all_blocks: HashSet<usize> = (0..cfg.blocks.len()).collect();
-        let entry = 0;
-
-        dominators.insert(entry, vec![entry].into_iter().collect());
-
-        for block in 1..cfg.blocks.len() {
-            dominators.insert(block, all_blocks.clone());
-        }
-
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (block, preds) in predecessors.iter().enumerate().skip(1) {
-                if preds.is_empty() {
-                    continue;
-                }
-
-                let mut current_intersection =
-                    dominators.get(&preds[0]).cloned().unwrap_or_default();
-                for &pred in preds.iter().skip(1) {
-                    if let Some(pred_doms) = dominators.get(&pred) {
-                        current_intersection = current_intersection
-                            .intersection(pred_doms)
-                            .cloned()
-                            .collect();
-                    }
-                }
-                current_intersection.insert(block);
-
-                let old_doms = dominators.get(&block).unwrap();
-                if &current_intersection != old_doms {
-                    dominators.insert(block, current_intersection);
-                    changed = true;
-                }
-            }
-        }
-        dominators
-    }
-
-    fn get_loop_body(
-        &self,
-        predecessors: &[Vec<usize>],
-        header: usize,
-        tail: usize,
-    ) -> HashSet<usize> {
-        let mut loop_body = HashSet::new();
-        loop_body.insert(header);
-        loop_body.insert(tail);
-
-        let mut stack = vec![tail];
-
-        while let Some(node) = stack.pop() {
-            for &pred in &predecessors[node] {
-                if !loop_body.contains(&pred) {
-                    loop_body.insert(pred);
-                    stack.push(pred);
-                }
-            }
-        }
-        loop_body
-    }
-
-    fn compute_invariants(
-        &self,
-        cfg: &Cfg,
-        loop_body: &HashSet<usize>,
-        dominators: &HashMap<usize, HashSet<usize>>,
-    ) -> Vec<Instruction> {
-        let mut invariants_set: HashSet<String> = HashSet::new();
-        let mut invariant_instrs: Vec<Instruction> = Vec::new();
-
-        let mut def_counts = HashMap::new();
-        for &block_id in loop_body {
-            for inst in &cfg.blocks[block_id].instructions {
-                match inst {
-                    Instruction::Assign { dst, .. } | Instruction::Binary { dst, .. } => {
-                        *def_counts.entry(dst.clone()).or_insert(0) += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &block_id in loop_body {
-                for inst in &cfg.blocks[block_id].instructions {
-                    match inst {
-                        Instruction::Assign { dst, value } => {
-                            if invariants_set.contains(dst) {
-                                continue;
-                            }
-                            if def_counts.get(dst) != Some(&1) {
-                                continue;
-                            }
-                            if self.is_value_stable(value, loop_body, &invariants_set, cfg)
-                                && self.is_safe_to_move(dst, block_id, loop_body, dominators, cfg)
-                            {
-                                invariants_set.insert(dst.clone());
-                                invariant_instrs.push(inst.clone());
-                                changed = true;
-                            }
-                        }
-                        Instruction::Binary {
-                            dst,
-                            op: _,
-                            lhs,
-                            rhs,
-                        } => {
-                            if invariants_set.contains(dst) {
-                                continue;
-                            }
-                            if def_counts.get(dst) != Some(&1) {
-                                continue;
-                            }
-                            if self.is_value_stable(lhs, loop_body, &invariants_set, cfg)
-                                && self.is_value_stable(rhs, loop_body, &invariants_set, cfg)
-                                && self.is_safe_to_move(dst, block_id, loop_body, dominators, cfg)
-                            {
-                                invariants_set.insert(dst.clone());
-                                invariant_instrs.push(inst.clone());
-                                changed = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        invariant_instrs
-    }
-
-    fn is_safe_to_move(
-        &self,
-        dst: &str,
-        def_block: usize,
-        loop_body: &HashSet<usize>,
-        dominators: &HashMap<usize, HashSet<usize>>,
-        cfg: &Cfg,
-    ) -> bool {
-        // 1. Find exit blocks of the loop
-        let mut exit_blocks = HashSet::new();
-        for &block_id in loop_body {
-            let block = &cfg.blocks[block_id];
-            for &succ in &block.successors {
-                if !loop_body.contains(&succ) {
-                    exit_blocks.insert(block_id);
-                }
-            }
-        }
-
-        // 2. Check if def_block dominates all exit blocks
-        let dominates_all_exits = exit_blocks.iter().all(|&exit_block| {
-            if let Some(doms) = dominators.get(&exit_block) {
-                doms.contains(&def_block)
-            } else {
-                false
-            }
-        });
-
-        if dominates_all_exits {
+fn hoist_once(func: &mut TacFunction) -> bool {
+    let mut cfg = build_cfg(func);
+    let defs = count_defs(func);
+    for l in find_loops(&cfg) {
+        let hoisted = take_invariants(&mut cfg, &l, &defs);
+        if !hoisted.is_empty() {
+            insert_preheader(&mut cfg, &l, hoisted, next_label(func));
+            func.instrs = cfg.into_instrs();
             return true;
         }
+    }
+    false
+}
 
-        // 3. Check if variable is not used after/outside the loop
-        let mut used_after_loop = false;
-        for (i, block) in cfg.blocks.iter().enumerate() {
-            if !loop_body.contains(&i) {
-                for inst in &block.instructions {
-                    if uses_variable(inst, dst) {
-                        used_after_loop = true;
-                        break;
+fn take_invariants(cfg: &mut Cfg, l: &Loop, defs: &HashMap<VReg, usize>) -> Vec<TacInstr> {
+    let mut changing: HashSet<VReg> = HashSet::new();
+    let mut writes_memory = false;
+    for block in &l.body {
+        for instr in &cfg.blocks[*block].instrs {
+            changing.extend(instr.def().as_ref().and_then(VReg::of));
+            writes_memory |= matches!(
+                instr,
+                TacInstr::Store { .. }
+                    | TacInstr::Call { .. }
+                    | TacInstr::CopyBlock { .. }
+                    | TacInstr::ZeroBlock { .. }
+            );
+        }
+    }
+
+    let mut order: Vec<usize> = l.body.iter().copied().collect();
+    order.sort_unstable();
+    let mut hoisted = Vec::new();
+    let mut progress = true;
+    while progress {
+        progress = false;
+        for block in &order {
+            let instrs = std::mem::take(&mut cfg.blocks[*block].instrs);
+            for instr in instrs {
+                let single = instr
+                    .def()
+                    .as_ref()
+                    .and_then(VReg::of)
+                    .filter(|reg| matches!(reg, VReg::Temp(_)) && defs[reg] == 1);
+                let stable = instr
+                    .uses()
+                    .into_iter()
+                    .filter_map(VReg::of)
+                    .all(|reg| !changing.contains(&reg));
+                match single {
+                    Some(reg) if stable && can_run_early(&instr, writes_memory) => {
+                        changing.remove(&reg);
+                        hoisted.push(instr);
+                        progress = true;
+                    }
+                    _ => cfg.blocks[*block].instrs.push(instr),
+                }
+            }
+        }
+    }
+    hoisted
+}
+
+/// A instrução pode rodar mesmo se o laço não a executaria? Só se não falhar.
+fn can_run_early(instr: &TacInstr, writes_memory: bool) -> bool {
+    match instr {
+        TacInstr::BinOp {
+            op: BinOp::Div | BinOp::Mod,
+            rhs,
+            ty,
+            ..
+        } => {
+            ty.is_float()
+                || matches!(rhs, Operand::Const(ConstValue::Int(value)) if *value != 0 && *value != -1)
+        }
+        TacInstr::BinOp { .. } | TacInstr::UnOp { .. } | TacInstr::Cast { .. } => true,
+        TacInstr::Load { addr, .. } => {
+            !writes_memory && matches!(addr, Operand::Addr(_) | Operand::Global(_))
+        }
+        _ => false,
+    }
+}
+
+fn next_label(func: &TacFunction) -> LabelId {
+    let last = func.instrs.iter().filter_map(|instr| match instr {
+        TacInstr::Label(label) => Some(label.0),
+        _ => None,
+    });
+    LabelId(last.max().map_or(0, |label| label + 1))
+}
+
+/// Cria, logo antes da entrada do laço, um bloco por onde só passa quem chega
+/// de fora.
+fn insert_preheader(cfg: &mut Cfg, l: &Loop, hoisted: Vec<TacInstr>, fresh: LabelId) {
+    let Some(TacInstr::Label(header)) = cfg.blocks[l.header].instrs.first().cloned() else {
+        // Sem rótulo só se chega à entrada caindo nela, e aí não há volta.
+        unreachable!("a entrada de um laço sempre tem rótulo");
+    };
+    for block in 0..cfg.blocks.len() {
+        if l.body.contains(&block) {
+            continue;
+        }
+        match cfg.blocks[block].instrs.last_mut() {
+            Some(TacInstr::Jump { label }) if *label == header => *label = fresh,
+            Some(TacInstr::CondJump {
+                then_label,
+                else_label,
+                ..
+            }) => {
+                for label in [then_label, else_label] {
+                    if *label == header {
+                        *label = fresh;
                     }
                 }
             }
-        }
-
-        !used_after_loop
-    }
-
-    fn is_value_stable(
-        &self,
-        val: &Value,
-        loop_body: &HashSet<usize>,
-        invariants: &HashSet<String>,
-        cfg: &Cfg,
-    ) -> bool {
-        match val {
-            Value::Int(_) => true,
-            Value::Temp(name) => {
-                if invariants.contains(name) {
-                    return true;
-                }
-                self.is_defined_outside_loop(name, loop_body, cfg)
-            }
+            _ => {}
         }
     }
-
-    fn is_defined_outside_loop(&self, name: &str, loop_body: &HashSet<usize>, cfg: &Cfg) -> bool {
-        for &block_id in loop_body {
-            let block = &cfg.blocks[block_id];
-            for inst in &block.instructions {
-                match inst {
-                    Instruction::Assign { dst, .. } | Instruction::Binary { dst, .. }
-                        if dst == name =>
-                    {
-                        return false;
-                    }
-                    _ => {}
-                }
-            }
+    // Quem está no laço e cairia na entrada passaria pelo bloco novo.
+    if l.header > 0 && l.body.contains(&(l.header - 1)) {
+        let previous = &mut cfg.blocks[l.header - 1].instrs;
+        if !previous.last().is_some_and(TacInstr::is_terminator) {
+            previous.push(TacInstr::Jump { label: header });
         }
-        true
     }
+    let mut instrs = vec![TacInstr::Label(fresh)];
+    instrs.extend(hoisted);
+    instrs.append(&mut cfg.blocks[l.header].instrs);
+    cfg.blocks[l.header].instrs = instrs;
 }

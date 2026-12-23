@@ -78,6 +78,10 @@ pub enum Expr {
 
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>, Span),
     Member(Box<Expr>, MemberAccess, String, Span),
+    /// `{ a, b, ... }`, válido só como inicializador de uma declaração.
+    InitList(Vec<Expr>, Span),
+    /// `a, b`: avalia `a`, descarta, e vale `b`.
+    Comma(Box<Expr>, Box<Expr>, Span),
 }
 
 impl Expr {
@@ -99,6 +103,8 @@ impl Expr {
             Expr::SizeofType(_, s) => s.clone(),
             Expr::Ternary(_, _, _, s) => s.clone(),
             Expr::Member(_, _, _, s) => s.clone(),
+            Expr::InitList(_, s) => s.clone(),
+            Expr::Comma(_, _, s) => s.clone(),
         }
     }
 }
