@@ -1,14 +1,12 @@
+//! Troca o uso de uma cópia pelo valor original.
+
 use std::collections::HashMap;
 
-use super::OptPass;
-use crate::codegen::inter::{Cfg, Instruction, Value};
+use super::{each_function, OptPass};
+use crate::codegen::inter::flow::{count_defs, VReg};
+use crate::ir::cfg::build_cfg;
+use crate::ir::tac::{Operand, TacFunction, TacInstr, TacProgram};
 
-/// Copy propagation e constant propagation, combinadas, sobre o TAC.
-///
-/// Para cada bloco basico, mantem um mapa `temp -> valor` com a ultima
-/// atribuicao simples (`dst = src` ou `dst = literal`) conhecida para cada
-/// destino. Usos subsequentes desse destino sao substituidos diretamente
-/// pelo valor mapeado, ate que o destino seja redefinido.
 pub struct CopyPropagationPass;
 
 impl OptPass for CopyPropagationPass {
@@ -16,209 +14,83 @@ impl OptPass for CopyPropagationPass {
         "copy-propagation"
     }
 
-    fn run(&self, cfg: &mut Cfg) -> bool {
-        let mut changed = false;
-
-        for block in &mut cfg.blocks {
-            changed |= propagate_in_block(&mut block.instructions);
-        }
-
-        changed
+    fn run(&self, program: &mut TacProgram) -> bool {
+        each_function(program, |func| {
+            let global = propagate_single_defs(func);
+            propagate_in_blocks(func) || global
+        })
     }
 }
 
-type CopyMap = HashMap<String, Value>;
-
-fn propagate_in_block(instructions: &mut [Instruction]) -> bool {
-    let mut changed = false;
-    let mut copies: CopyMap = HashMap::new();
-
-    for instruction in instructions.iter_mut() {
-        match instruction {
-            Instruction::Assign { dst, value } => {
-                let resolved = resolve(&copies, value);
-                if resolved != *value {
-                    *value = resolved.clone();
-                    changed = true;
-                }
-
-                invalidate(&mut copies, dst);
-                if !matches!(&resolved, Value::Temp(name) if name == dst) {
-                    copies.insert(dst.clone(), resolved);
-                }
-            }
-            Instruction::Binary { dst, lhs, rhs, .. } => {
-                let resolved_lhs = resolve(&copies, lhs);
-                if resolved_lhs != *lhs {
-                    *lhs = resolved_lhs;
-                    changed = true;
-                }
-
-                let resolved_rhs = resolve(&copies, rhs);
-                if resolved_rhs != *rhs {
-                    *rhs = resolved_rhs;
-                    changed = true;
-                }
-
-                invalidate(&mut copies, dst);
-            }
-            Instruction::Nop => {}
+/// Cópias que valem na função inteira.
+///
+/// Uma constante pode substituir qualquer registrador escrito uma única vez: um
+/// uso anterior à escrita leria uma variável não inicializada. Para copiar outro
+/// registrador isso não basta, porque ele pode mudar entre uma volta e outra de
+/// um laço. Exige-se então que o destino seja um temporário (o lowering garante
+/// que a definição domina todo uso) e que a origem também só tenha uma escrita.
+fn propagate_single_defs(func: &mut TacFunction) -> bool {
+    let defs = count_defs(func);
+    let mut copies: HashMap<VReg, Operand> = HashMap::new();
+    for instr in &func.instrs {
+        let TacInstr::Copy { dst, src, .. } = instr else {
+            continue;
+        };
+        let Some(reg) = VReg::of(dst).filter(|reg| defs[reg] == 1) else {
+            continue;
+        };
+        let stable = match (VReg::of(src), &reg) {
+            (None, _) => true,
+            (Some(src), VReg::Temp(_)) => match &src {
+                VReg::Temp(_) => defs[&src] == 1,
+                VReg::Var(name) => func.params.contains(name) && defs[&src] == 1,
+            },
+            _ => false,
+        };
+        if stable {
+            copies.insert(reg, src.clone());
         }
     }
-
+    let mut changed = false;
+    for instr in &mut func.instrs {
+        changed |= replace_uses(instr, &copies);
+    }
     changed
 }
 
-fn resolve(copies: &CopyMap, value: &Value) -> Value {
-    match value {
-        Value::Temp(name) => copies.get(name).cloned().unwrap_or_else(|| value.clone()),
-        other => other.clone(),
-    }
-}
-
-/// Remove do mapa qualquer entrada que dependa de `name`, seja como chave
-/// (o proprio destino esta sendo redefinido) ou como valor (algum outro
-/// destino havia sido marcado como copia de `name`).
-fn invalidate(copies: &mut CopyMap, name: &str) {
-    copies.remove(name);
-    copies.retain(|_, v| !matches!(v, Value::Temp(n) if n == name));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::codegen::inter::{BasicBlock, BinaryOp};
-
-    fn assign(dst: &str, value: Value) -> Instruction {
-        Instruction::Assign {
-            dst: dst.to_string(),
-            value,
+/// Cópias que valem do ponto em que são feitas até o fim do bloco.
+fn propagate_in_blocks(func: &mut TacFunction) -> bool {
+    let mut cfg = build_cfg(func);
+    let mut changed = false;
+    for block in &mut cfg.blocks {
+        let mut copies: HashMap<VReg, Operand> = HashMap::new();
+        for instr in &mut block.instrs {
+            changed |= replace_uses(instr, &copies);
+            let Some(written) = instr.def() else {
+                continue;
+            };
+            copies.retain(|_, src| *src != written);
+            if let Some(reg) = VReg::of(&written) {
+                copies.remove(&reg);
+                if let TacInstr::Copy { src, .. } = instr {
+                    if *src != written {
+                        copies.insert(reg, src.clone());
+                    }
+                }
+            }
         }
     }
+    func.instrs = cfg.into_instrs();
+    changed
+}
 
-    fn binary(dst: &str, op: BinaryOp, lhs: Value, rhs: Value) -> Instruction {
-        Instruction::Binary {
-            dst: dst.to_string(),
-            op,
-            lhs,
-            rhs,
+fn replace_uses(instr: &mut TacInstr, copies: &HashMap<VReg, Operand>) -> bool {
+    let mut changed = false;
+    for operand in instr.uses_mut() {
+        if let Some(value) = VReg::of(operand).and_then(|reg| copies.get(&reg)) {
+            *operand = value.clone();
+            changed = true;
         }
     }
-
-    #[test]
-    fn propagates_simple_copy() {
-        let mut block = BasicBlock::new("entry");
-        block.instructions.push(binary(
-            "a",
-            BinaryOp::Add,
-            Value::Temp("p".into()),
-            Value::Temp("q".into()),
-        ));
-        block
-            .instructions
-            .push(assign("b", Value::Temp("a".into())));
-        block.instructions.push(binary(
-            "c",
-            BinaryOp::Add,
-            Value::Temp("b".into()),
-            Value::Int(1),
-        ));
-
-        let changed = propagate_in_block(&mut block.instructions);
-
-        assert!(changed);
-        assert_eq!(
-            block.instructions[2],
-            binary("c", BinaryOp::Add, Value::Temp("a".into()), Value::Int(1))
-        );
-    }
-
-    #[test]
-    fn propagates_constant() {
-        let mut block = BasicBlock::new("entry");
-        block.instructions.push(assign("x", Value::Int(10)));
-        block.instructions.push(binary(
-            "y",
-            BinaryOp::Mul,
-            Value::Temp("x".into()),
-            Value::Int(2),
-        ));
-
-        let changed = propagate_in_block(&mut block.instructions);
-
-        assert!(changed);
-        assert_eq!(
-            block.instructions[1],
-            binary("y", BinaryOp::Mul, Value::Int(10), Value::Int(2))
-        );
-    }
-
-    #[test]
-    fn stops_propagating_after_redefinition() {
-        let mut block = BasicBlock::new("entry");
-        block.instructions.push(assign("x", Value::Int(10)));
-        block
-            .instructions
-            .push(assign("x", Value::Temp("p".into())));
-        block.instructions.push(binary(
-            "y",
-            BinaryOp::Mul,
-            Value::Temp("x".into()),
-            Value::Int(2),
-        ));
-
-        propagate_in_block(&mut block.instructions);
-
-        assert_eq!(
-            block.instructions[2],
-            binary("y", BinaryOp::Mul, Value::Temp("p".into()), Value::Int(2))
-        );
-    }
-
-    #[test]
-    fn invalidates_dependents_when_source_is_redefined() {
-        let mut block = BasicBlock::new("entry");
-        block
-            .instructions
-            .push(assign("b", Value::Temp("a".into())));
-        block.instructions.push(assign("a", Value::Int(7)));
-        block.instructions.push(binary(
-            "c",
-            BinaryOp::Add,
-            Value::Temp("b".into()),
-            Value::Int(1),
-        ));
-
-        propagate_in_block(&mut block.instructions);
-
-        assert_eq!(
-            block.instructions[2],
-            binary("c", BinaryOp::Add, Value::Temp("b".into()), Value::Int(1))
-        );
-    }
-
-    #[test]
-    fn pass_runs_across_blocks_and_reports_changes() {
-        let mut cfg = Cfg::new();
-
-        let mut block = BasicBlock::new("entry");
-        block.instructions.push(assign("a", Value::Int(3)));
-        block.instructions.push(binary(
-            "b",
-            BinaryOp::Add,
-            Value::Temp("a".into()),
-            Value::Int(1),
-        ));
-        cfg.add_block(block);
-
-        let pass = CopyPropagationPass;
-        let changed = pass.run(&mut cfg);
-
-        assert!(changed);
-        assert_eq!(
-            cfg.blocks[0].instructions[1],
-            binary("b", BinaryOp::Add, Value::Int(3), Value::Int(1))
-        );
-        assert!(!pass.run(&mut cfg));
-    }
+    changed
 }

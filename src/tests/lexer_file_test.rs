@@ -16,6 +16,14 @@ mod tests {
         scanner
     }
 
+    /// Tokens do arquivo, sem o `typedef ... size_t;` que `stdio.h` declara.
+    fn without_prelude(scanner: &Scanner) -> Vec<TokenKind> {
+        let all = kinds(scanner);
+        let end = all.iter().position(|kind| *kind == TokenKind::Semicolon);
+        assert_eq!(all[0], TokenKind::Typedef);
+        all[end.unwrap() + 1..].to_vec()
+    }
+
     fn kinds(scanner: &Scanner) -> Vec<TokenKind> {
         scanner
             .tokens
@@ -49,17 +57,17 @@ mod tests {
             TokenKind::Semicolon,
             TokenKind::RightBrace,
         ];
-        assert_eq!(kinds(&scanner), expected);
+        assert_eq!(without_prelude(&scanner), expected);
     }
 
     #[test]
     fn hello_world_int_keyword_at_line3_col1() {
         let scanner = lex_file("hello_world.c");
-        // linha 1: #include (diretiva ignorada), linha 2: vazia, linha 3: int main()
+        // linha 1: #include (declara `size_t`), linha 2: vazia, linha 3: int main()
         let first = scanner
             .tokens
             .iter()
-            .find(|t| t.kind != TokenKind::Eof)
+            .find(|t| t.kind == TokenKind::Int)
             .unwrap();
         assert_eq!(first.kind, TokenKind::Int);
         assert_eq!(first.line, 3, "esperado 'int' na linha 3");
@@ -77,12 +85,12 @@ mod tests {
         let expected = vec![
             // int x = 42;
             TokenKind::Int, TokenKind::Identifier("x".into()), TokenKind::Equal, TokenKind::IntLiteral(42), TokenKind::Semicolon,
-            // float y = 3.14f;
-            TokenKind::Float, TokenKind::Identifier("y".into()), TokenKind::Equal, TokenKind::FloatLiteral(3.14), TokenKind::Semicolon,
+            // float y = 3.14f;  (o sufixo dá o tipo do literal)
+            TokenKind::Float, TokenKind::Identifier("y".into()), TokenKind::Equal, TokenKind::SingleLiteral(3.14), TokenKind::Semicolon,
             // char c = 'A';
             TokenKind::Char, TokenKind::Identifier("c".into()), TokenKind::Equal, TokenKind::CharLiteral('A'), TokenKind::Semicolon,
             // unsigned long ul = 0xFFUL;
-            TokenKind::Unsigned, TokenKind::Long, TokenKind::Identifier("ul".into()), TokenKind::Equal, TokenKind::IntLiteral(255), TokenKind::Semicolon,
+            TokenKind::Unsigned, TokenKind::Long, TokenKind::Identifier("ul".into()), TokenKind::Equal, TokenKind::TypedIntLiteral { value: 255, unsigned: true, long: true }, TokenKind::Semicolon,
             // const int MAX = 100;
             TokenKind::Const, TokenKind::Int, TokenKind::Identifier("MAX".into()), TokenKind::Equal, TokenKind::IntLiteral(100), TokenKind::Semicolon,
         ];
@@ -98,8 +106,8 @@ mod tests {
         let float_tok = scanner
             .tokens
             .iter()
-            .find(|t| matches!(t.kind, TokenKind::FloatLiteral(_)))
-            .expect("FloatLiteral não encontrado");
+            .find(|t| matches!(t.kind, TokenKind::SingleLiteral(_)))
+            .expect("SingleLiteral não encontrado");
         let lexeme = &src[float_tok.span.start..float_tok.span.end];
         assert_eq!(lexeme, "3.14f");
 
@@ -107,7 +115,7 @@ mod tests {
         let int_tok = scanner
             .tokens
             .iter()
-            .find(|t| matches!(&t.kind, TokenKind::IntLiteral(255)))
+            .find(|t| matches!(&t.kind, TokenKind::TypedIntLiteral { value: 255, .. }))
             .expect("IntLiteral(255) não encontrado");
         let lexeme = &src[int_tok.span.start..int_tok.span.end];
         assert_eq!(lexeme, "0xFFUL");

@@ -3,8 +3,7 @@ name = "crusty"
 version = "0.1.0"
 edition = "2021"
 
-[dependencies]
-input-stream = "0.4.0"
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 memmap2 = "0.9.10"
 
 [dev-dependencies]

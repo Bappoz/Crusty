@@ -10,6 +10,8 @@ pub enum Type {
     Float,
     Double,
     Void,
+    /// `_Bool` (e `bool` de `stdbool.h`): converter para ele dá 0 ou 1.
+    Bool,
     Array(Box<Type>, Option<usize>),
     Pointer(Box<Type>),
     Struct(String),

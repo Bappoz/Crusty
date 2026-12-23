@@ -1,4 +1,6 @@
-use super::Cfg;
+//! Passes de otimização sobre a TAC e a escolha deles por nível `-O`.
+
+use crate::ir::tac::{TacFunction, TacProgram};
 
 pub mod constant_fold;
 pub mod copy_prop;
@@ -14,14 +16,23 @@ pub use dce::DeadCodeElimPass;
 pub use inline::InliningPass;
 pub use licm::LoopInvariantCodeMotionPass;
 
-/// Interface comum para passes de otimizacao sobre o CFG/TAC intermediario.
+/// Interface comum para passes de otimizacao sobre a TAC.
 ///
-/// Um pass deve retornar `true` quando altera o `Cfg`, permitindo que o
+/// Um pass deve retornar `true` quando altera o programa, permitindo que o
 /// `PassManager` itere ate ponto fixo.
 pub trait OptPass {
     fn name(&self) -> &'static str;
 
-    fn run(&self, cfg: &mut Cfg) -> bool;
+    fn run(&self, program: &mut TacProgram) -> bool;
+}
+
+/// Aplica um passe local a cada função; `true` se alguma mudou.
+fn each_function(program: &mut TacProgram, mut pass: impl FnMut(&mut TacFunction) -> bool) -> bool {
+    let mut changed = false;
+    for func in &mut program.functions {
+        changed |= pass(func);
+    }
+    changed
 }
 
 pub struct PassManager {
@@ -52,14 +63,14 @@ impl PassManager {
     /// Executa todos os passes ate ponto fixo ou `max_iter` iteracoes.
     ///
     /// Retorna o numero de iteracoes completas executadas.
-    pub fn run(&self, cfg: &mut Cfg, max_iter: usize) -> usize {
+    pub fn run(&self, program: &mut TacProgram, max_iter: usize) -> usize {
         let mut iterations = 0;
 
         for _ in 0..max_iter {
             let mut changed = false;
 
             for pass in &self.passes {
-                changed |= pass.run(cfg);
+                changed |= pass.run(program);
             }
 
             iterations += 1;
@@ -128,6 +139,15 @@ pub fn pipeline_for_level(level: OptLevel) -> PassManager {
     pm
 }
 
+/// Limite de rodadas do ponto fixo. Os passes só encolhem ou movem código, então
+/// na prática param bem antes.
+const MAX_ROUNDS: usize = 20;
+
+/// Otimiza o programa inteiro no nível pedido.
+pub fn optimize(program: &mut TacProgram, level: OptLevel) {
+    pipeline_for_level(level).run(program, MAX_ROUNDS);
+}
+
 pub fn default_pipeline() -> PassManager {
     pipeline_for_level(OptLevel::O2)
 }
@@ -135,32 +155,6 @@ pub fn default_pipeline() -> PassManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::inter::{BasicBlock, BinaryOp, Instruction, Value};
-
-    #[test]
-    fn pass_manager_runs_until_fixed_point() {
-        let mut cfg = Cfg::new();
-        let mut block = BasicBlock::new("entry");
-        block.instructions.push(Instruction::Binary {
-            dst: "t0".to_string(),
-            op: BinaryOp::Add,
-            lhs: Value::Int(2),
-            rhs: Value::Int(3),
-        });
-        cfg.add_block(block);
-
-        let mut pm = PassManager::new();
-        pm.add(ConstantFoldPass);
-
-        assert_eq!(pm.run(&mut cfg, 10), 2);
-        assert_eq!(
-            cfg.blocks[0].instructions[0],
-            Instruction::Assign {
-                dst: "t0".to_string(),
-                value: Value::Int(5),
-            }
-        );
-    }
 
     #[test]
     fn opt_level_selects_expected_pipeline() {

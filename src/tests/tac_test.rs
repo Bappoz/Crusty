@@ -1,6 +1,5 @@
-use crate::common::ast::ast::Type;
 use crate::common::ast::expr::BinOp;
-use crate::ir::tac::{LabelGen, LabelId, Operand, TacInstr, TempGen, TempId};
+use crate::ir::tac::{LabelGen, LabelId, Operand, TacInstr, TempGen, TempId, Ty};
 
 #[test]
 fn tac_instr_display_binop() {
@@ -9,7 +8,7 @@ fn tac_instr_display_binop() {
         op: BinOp::Add,
         lhs: Operand::Temp(TempId(1)),
         rhs: Operand::Temp(TempId(2)),
-        ty: Type::Int,
+        ty: Ty::I32,
     };
 
     assert_eq!(instr.to_string(), "t0 = t1 + t2");

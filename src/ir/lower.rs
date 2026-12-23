@@ -1,51 +1,80 @@
+//! Tradução da AST para TAC tipada.
+//!
+//! A análise semântica já aprovou o programa; aqui cada expressão devolve o
+//! operando e o tipo C dele, e toda conversão implícita da linguagem vira uma
+//! instrução explícita. O que este compilador não traduz corretamente é
+//! recusado com erro, nunca aproximado.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+
 use crate::common::ast::{
-    ast::{Program, QualifierType, Type},
+    ast::Program,
     decl::Decl,
-    expr::{BinOp, Expr, Literal, MemberAccess, PostfixOp, PrefixOp, UnOp},
-    stmt::{Stmt, SwitchLabel},
+    expr::{BinOp, Expr, Literal, MemberAccess, UnOp},
+    stmt::{Stmt, SwitchCase, SwitchLabel},
 };
-use crate::common::errors::types::CodegenError;
+use crate::common::libc;
+use crate::common::utils::char_utils::{c_bytes, char_value};
+use crate::ir::eval;
 use crate::ir::tac::{
-    ConstValue, LabelGen, LabelId, Operand, TacFunction, TacGlobal, TacInstr, TacProgram, TempGen,
-    TempId,
+    ConstValue, LabelGen, LabelId, Operand, Slot, StaticRef, TacFunction, TacGlobal, TacInstr,
+    TacProgram, TempGen, TempId, Ty,
 };
-use std::collections::HashMap;
+use crate::ir::types::{codegen_error, CType, LowerResult, TypeTable};
 
-type LowerResult<T> = Result<T, CodegenError>;
-
-/// Layout calculado de uma struct: offset (em bytes, a partir do endereco
-/// base da struct) e tipo resolvido de cada campo, mais o tamanho total
-/// (arredondado para a maior alinhamento entre os campos).
 #[derive(Debug, Clone)]
-struct StructLayout {
-    fields: Vec<(String, i64, Type)>,
-    size: i64,
+struct Signature {
+    ret: CType,
+    params: Vec<CType>,
 }
+
+/// O que é visível em todo o programa: tipos, globais, enums e funções.
+#[derive(Debug, Clone, Default)]
+struct Context {
+    types: TypeTable,
+    globals: HashMap<String, CType>,
+    enums: HashMap<String, i64>,
+    functions: HashMap<String, Signature>,
+}
+
+/// Onde um nome local mora.
+#[derive(Debug, Clone)]
+enum Binding {
+    /// Registrador virtual.
+    Register(String, CType),
+    /// Espaço no frame.
+    Slot(String, CType),
+    /// `static` local: um global com nome próprio.
+    Static(String, CType),
+}
+
+/// Algo que pode ser lido ou escrito.
+enum Place {
+    Register(String, CType),
+    Memory(Operand, CType),
+}
+
+type Value = (Operand, CType);
 
 #[derive(Debug, Clone)]
 pub struct Lowerer {
+    context: Rc<Context>,
     temps: TempGen,
     labels: LabelGen,
     instrs: Vec<TacInstr>,
-    /// Tipo declarado de cada variavel/parametro visto ate agora na funcao
-    /// atual. Usado para resolver `sizeof(expr)`, indexacao via ponteiro e
-    /// acesso a membro; nao substitui a analise semantica (que ja validou o
-    /// programa antes do lowering).
-    var_types: HashMap<String, Type>,
-    /// Declaracoes locais atualmente visiveis, uma tabela por escopo lexico.
-    /// Evita que um local de bloco continue escondendo um global apos `}`.
-    local_scopes: Vec<HashMap<String, Type>>,
-    /// Tipos dos objetos no nivel de arquivo. Mantidos separados dos locais
-    /// para que um nome local sempre tenha precedencia durante o lowering.
-    global_types: HashMap<String, Type>,
-    /// Layout (offsets + tamanho) de cada struct declarada no programa,
-    /// calculado uma vez em `lower_program` e compartilhado entre as
-    /// funcoes. Vazio quando o `Lowerer` e usado isoladamente (ex.: testes
-    /// unitarios deste modulo via `Lowerer::new()`).
-    struct_layouts: HashMap<String, StructLayout>,
-    /// Tabela de `typedef`: nome do alias -> tipo subjacente (ainda podendo
-    /// ser outro alias, resolvido por `resolve_alias`).
-    typedefs: HashMap<String, Type>,
+    scopes: Vec<HashMap<String, Binding>>,
+    /// Quantas vezes cada nome já foi declarado, para separar os homônimos.
+    declared: HashMap<String, u32>,
+    slots: BTreeMap<String, Slot>,
+    statics: Vec<TacGlobal>,
+    /// Nomes que aparecem em `&nome`: precisam de endereço.
+    addressed: HashSet<String>,
+    function: String,
+    ret: CType,
+    /// Calcula operações entre constantes em vez de emiti-las. Usado só para
+    /// expressões que a linguagem exige constantes.
+    folding: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -54,692 +83,28 @@ struct ControlLabels {
     continue_label: Option<LabelId>,
 }
 
+/// Parâmetro oculto com o endereço onde uma função deixa a struct que retorna.
+const RETURN_POINTER: &str = "ret.ptr";
+
 impl Lowerer {
     pub fn new() -> Self {
-        Self::with_context(HashMap::new(), HashMap::new(), HashMap::new())
+        Self::with_context(Rc::new(Context::default()))
     }
 
-    fn with_context(
-        struct_layouts: HashMap<String, StructLayout>,
-        typedefs: HashMap<String, Type>,
-        global_types: HashMap<String, Type>,
-    ) -> Self {
+    fn with_context(context: Rc<Context>) -> Self {
         Self {
+            context,
             temps: TempGen::new(),
             labels: LabelGen::new(),
             instrs: Vec::new(),
-            var_types: HashMap::new(),
-            local_scopes: vec![HashMap::new()],
-            global_types,
-            struct_layouts,
-            typedefs,
-        }
-    }
-
-    /// Registra o tipo declarado de `name`, usado depois para resolver
-    /// `sizeof(name)`. Chamado para parametros de funcao e para cada
-    /// `VarDecl` conforme o lowering avanca.
-    fn declare_var_type(&mut self, name: &str, ty: &Type) {
-        self.var_types.insert(name.to_string(), ty.clone());
-        self.local_scopes
-            .last_mut()
-            .expect("lowerer sempre possui um escopo local")
-            .insert(name.to_string(), ty.clone());
-    }
-
-    fn type_of_var(&self, name: &str) -> Option<&Type> {
-        self.local_scopes
-            .iter()
-            .rev()
-            .find_map(|scope| scope.get(name))
-            .or_else(|| self.global_types.get(name))
-    }
-
-    fn operand_for_var(&self, name: &str) -> Operand {
-        let is_local = self
-            .local_scopes
-            .iter()
-            .rev()
-            .any(|scope| scope.contains_key(name));
-        if is_local || !self.global_types.contains_key(name) {
-            Operand::Var(name.to_string())
-        } else {
-            Operand::Global(name.to_string())
-        }
-    }
-
-    fn with_local_scope<T>(
-        &mut self,
-        lower: impl FnOnce(&mut Self) -> LowerResult<T>,
-    ) -> LowerResult<T> {
-        self.local_scopes.push(HashMap::new());
-        let result = lower(self);
-        self.local_scopes.pop();
-        result
-    }
-
-    /// Tamanho (em bytes) de cada variavel cujo valor nao cabe num slot
-    /// escalar de 8 bytes — structs locais e arrays fixos. Chamado ao final do
-    /// lowering de uma funcao, para popular `TacFunction::var_sizes`.
-    fn compute_var_sizes(&self) -> HashMap<String, i64> {
-        let mut sizes = HashMap::new();
-        for (name, ty) in &self.var_types {
-            match resolve_alias(ty, &self.typedefs) {
-                Type::Struct(struct_name) => {
-                    if let Some(layout) = self.struct_layouts.get(&struct_name) {
-                        sizes.insert(name.clone(), layout.size);
-                    }
-                }
-                array_ty @ Type::Array(_, _) => {
-                    if let Ok(size) = type_size(&array_ty) {
-                        sizes.insert(name.clone(), size);
-                    }
-                }
-                _ => {}
-            }
-        }
-        sizes
-    }
-
-    /// Infere se uma expressao produz um valor `double`, o suficiente para
-    /// escolher entre o caminho de codegen inteiro (`rax`/`rcx`) e o de
-    /// ponto flutuante (`xmm0`/`xmm1`) sem precisar reexecutar a analise
-    /// semantica completa. Qualquer expressao fora deste subconjunto e
-    /// tratada como inteira — escopo deliberadamente limitado a literais,
-    /// variaveis locais, aritmetica basica e cast, conforme a issue #172.
-    fn expr_type_for_codegen(&self, expr: &Expr) -> Type {
-        match expr {
-            Expr::Literal(Literal::Double(_), _) => Type::Double,
-            Expr::Ident(name, _) => self
-                .type_of_var(name)
-                .map(|ty| resolve_alias(ty, &self.typedefs))
-                .unwrap_or(Type::Int),
-            Expr::Binary(lhs, _, rhs, _) => {
-                if matches!(self.expr_type_for_codegen(lhs), Type::Double)
-                    || matches!(self.expr_type_for_codegen(rhs), Type::Double)
-                {
-                    Type::Double
-                } else {
-                    Type::Int
-                }
-            }
-            Expr::Unary(_, inner, _) => self.expr_type_for_codegen(inner),
-            Expr::Cast(qty, _, _) => resolve_alias(&qty.ty, &self.typedefs),
-            _ => Type::Int,
-        }
-    }
-
-    /// Infere o tipo estatico (ja resolvido de aliases de `typedef`) de um
-    /// subconjunto limitado de expressoes (identificadores, deref, indice
-    /// via ponteiro, membro de struct e cast) — o suficiente para resolver
-    /// o tamanho do elemento em `arr[i]` e o offset de campo em `s.campo`.
-    /// Nao substitui a analise semantica completa; expressoes fora desse
-    /// subconjunto retornam um erro explicito em vez de um palpite.
-    fn infer_type(&self, expr: &Expr) -> LowerResult<Type> {
-        match expr {
-            Expr::Ident(name, _) => self
-                .type_of_var(name)
-                .map(|ty| resolve_alias(ty, &self.typedefs))
-                .ok_or_else(|| codegen_error("tipo de variavel desconhecido no lowering", Some("type"))),
-            Expr::Unary(UnOp::Deref, inner, _) => match self.infer_type(inner)? {
-                Type::Pointer(t) | Type::Array(t, _) => Ok(resolve_alias(&t, &self.typedefs)),
-                _ => Err(codegen_error(
-                    "deref de valor que nao e ponteiro/array",
-                    Some("type"),
-                )),
-            },
-            Expr::Index(arr, _, _) => match self.infer_type(arr)? {
-                Type::Pointer(t) => Ok(resolve_alias(&t, &self.typedefs)),
-                Type::Array(t, Some(_)) => Ok(resolve_alias(&t, &self.typedefs)),
-                Type::Array(_, None) => Err(codegen_error(
-                    "indexacao de array com tamanho desconhecido nao suportada no lowering",
-                    Some("index"),
-                )),
-                _ => Err(codegen_error(
-                    "indexacao de valor que nao e ponteiro/array",
-                    Some("index"),
-                )),
-            },
-            Expr::Member(obj, access, field, _) => {
-                let layout = self.struct_layout_of_member_base(obj, access)?;
-                layout
-                    .fields
-                    .iter()
-                    .find(|(name, _, _)| name == field)
-                    .map(|(_, _, ty)| ty.clone())
-                    .ok_or_else(|| {
-                        codegen_error("campo de struct desconhecido no lowering", Some("member"))
-                    })
-            }
-            Expr::Cast(qty, _, _) => Ok(resolve_alias(&qty.ty, &self.typedefs)),
-            _ => Err(codegen_error(
-                "tipo de expressao nao inferido no lowering (suporte limitado a identificador, deref, indice, membro e cast)",
-                Some("type"),
-            )),
-        }
-    }
-
-    /// Resolve o layout da struct base de um acesso a membro: para `.`,
-    /// `obj` deve ser a propria struct; para `->`, `obj` deve ser um
-    /// ponteiro para struct.
-    fn struct_layout_of_member_base(
-        &self,
-        obj: &Expr,
-        access: &MemberAccess,
-    ) -> LowerResult<&StructLayout> {
-        let struct_name = match access {
-            MemberAccess::Direct => match self.infer_type(obj)? {
-                Type::Struct(name) => name,
-                _ => {
-                    return Err(codegen_error(
-                        "acesso '.' em valor que nao e struct",
-                        Some("member"),
-                    ))
-                }
-            },
-            MemberAccess::Pointer => match self.infer_type(obj)? {
-                Type::Pointer(inner) => match resolve_alias(&inner, &self.typedefs) {
-                    Type::Struct(name) => name,
-                    _ => {
-                        return Err(codegen_error(
-                            "acesso '->' em ponteiro que nao e para struct",
-                            Some("member"),
-                        ))
-                    }
-                },
-                _ => {
-                    return Err(codegen_error(
-                        "acesso '->' em valor que nao e ponteiro",
-                        Some("member"),
-                    ))
-                }
-            },
-        };
-        self.struct_layouts.get(&struct_name).ok_or_else(|| {
-            codegen_error(
-                "layout de struct desconhecido no lowering (campo agregado aninhado nao suportado, ou struct nunca declarada)",
-                Some("member"),
-            )
-        })
-    }
-
-    /// Calcula o endereco (em bytes) de `arr[idx]`.
-    ///
-    /// Para ponteiros, a base e o valor do ponteiro. Para arrays fixos, a
-    /// base e o endereco do bloco contiguo reservado para a variavel.
-    fn lower_index_address(&mut self, arr: &Expr, idx: &Expr) -> LowerResult<Operand> {
-        let (elem_ty, base_ptr) = match self.infer_type(arr)? {
-            Type::Pointer(inner) => (resolve_alias(&inner, &self.typedefs), self.lower_expr(arr)?),
-            Type::Array(inner, Some(_)) => (
-                resolve_alias(&inner, &self.typedefs),
-                self.lower_address_of(arr)?,
-            ),
-            Type::Array(_, None) => {
-                return Err(codegen_error(
-                    "indexacao de array com tamanho desconhecido nao suportada no lowering",
-                    Some("index"),
-                ))
-            }
-            _ => {
-                return Err(codegen_error(
-                    "indexacao de valor que nao e ponteiro/array",
-                    Some("index"),
-                ))
-            }
-        };
-        let elem_size = type_size(&elem_ty)?;
-        let idx_op = self.lower_expr(idx)?;
-
-        let offset = if elem_size == 1 {
-            idx_op
-        } else {
-            let scaled = self.fresh_temp();
-            self.instrs.push(TacInstr::BinOp {
-                dst: scaled,
-                op: BinOp::Mul,
-                lhs: idx_op,
-                rhs: Operand::Const(ConstValue::Int(elem_size)),
-                ty: Type::Int,
-            });
-            Operand::Temp(scaled)
-        };
-
-        let addr = self.fresh_temp();
-        self.instrs.push(TacInstr::BinOp {
-            dst: addr,
-            op: BinOp::Add,
-            lhs: base_ptr,
-            rhs: offset,
-            ty: Type::Int,
-        });
-        Ok(Operand::Temp(addr))
-    }
-
-    /// Calcula o endereco (em bytes) de `obj.campo` ou `obj->campo`:
-    /// endereco da struct base + offset do campo no layout.
-    fn lower_member_address(
-        &mut self,
-        obj: &Expr,
-        access: &MemberAccess,
-        field: &str,
-    ) -> LowerResult<Operand> {
-        let field_offset = {
-            let layout = self.struct_layout_of_member_base(obj, access)?;
-            layout
-                .fields
-                .iter()
-                .find(|(name, _, _)| name == field)
-                .map(|(_, offset, _)| *offset)
-                .ok_or_else(|| {
-                    codegen_error("campo de struct desconhecido no lowering", Some("member"))
-                })?
-        };
-
-        let base_addr = match access {
-            MemberAccess::Direct => self.lower_address_of(obj)?,
-            MemberAccess::Pointer => self.lower_expr(obj)?,
-        };
-
-        if field_offset == 0 {
-            return Ok(base_addr);
-        }
-
-        let addr = self.fresh_temp();
-        self.instrs.push(TacInstr::BinOp {
-            dst: addr,
-            op: BinOp::Add,
-            lhs: base_addr,
-            rhs: Operand::Const(ConstValue::Int(field_offset)),
-            ty: Type::Int,
-        });
-        Ok(Operand::Temp(addr))
-    }
-
-    /// Calcula o *endereco* (nao o valor) de uma expressao-lvalue:
-    /// identificador, `*p` (endereco = o proprio `p`), `arr[i]` ou
-    /// `obj.campo`/`obj->campo`.
-    fn lower_address_of(&mut self, expr: &Expr) -> LowerResult<Operand> {
-        match expr {
-            Expr::Ident(name, _) => {
-                let temp = self.fresh_temp();
-                let src = self.operand_for_var(name);
-                self.instrs.push(TacInstr::UnOp {
-                    dst: temp,
-                    op: UnOp::AddrOf,
-                    src,
-                    ty: Type::Int,
-                });
-                Ok(Operand::Temp(temp))
-            }
-            Expr::Unary(UnOp::Deref, inner, _) => self.lower_expr(inner),
-            Expr::Index(arr, idx, _) => self.lower_index_address(arr, idx),
-            Expr::Member(obj, access, field, _) => self.lower_member_address(obj, access, field),
-            _ => Err(codegen_error(
-                "nao e possivel obter o endereco desta expressao no lowering",
-                Some("addr"),
-            )),
-        }
-    }
-
-    pub fn lower_expr(&mut self, expr: &Expr) -> LowerResult<Operand> {
-        match expr {
-            Expr::Literal(value, _) => Ok(Operand::Const(lower_literal(value))),
-            Expr::Ident(name, _) => Ok(self.operand_for_var(name)),
-            Expr::Binary(lhs_expr, op, rhs_expr, _) => {
-                let ty = self.expr_type_for_codegen(expr);
-                let lhs = self.lower_expr(lhs_expr)?;
-                let rhs = self.lower_expr(rhs_expr)?;
-                let dst = self.fresh_temp();
-                self.instrs.push(TacInstr::BinOp {
-                    dst,
-                    op: op.clone(),
-                    lhs,
-                    rhs,
-                    ty,
-                });
-                Ok(Operand::Temp(dst))
-            }
-            Expr::Unary(op, src_expr, _) => {
-                let ty = self.expr_type_for_codegen(src_expr);
-                let src = self.lower_expr(src_expr)?;
-                let dst = self.fresh_temp();
-                self.instrs.push(TacInstr::UnOp {
-                    dst,
-                    op: op.clone(),
-                    src,
-                    ty,
-                });
-                Ok(Operand::Temp(dst))
-            }
-            Expr::Prefix(op, target, _) => self.lower_prefix(op, target),
-            Expr::Postfix(op, target, _) => self.lower_postfix(op, target),
-            Expr::Call(callee, args, _) => {
-                let fn_name = match callee.as_ref() {
-                    Expr::Ident(name, _) => name.clone(),
-                    _ => {
-                        return Err(codegen_error(
-                            "chamada por expressao nao suportada no lowering",
-                            Some("call"),
-                        ));
-                    }
-                };
-                let mut lowered_args = Vec::with_capacity(args.len());
-                for arg in args {
-                    lowered_args.push(self.lower_expr(arg)?);
-                }
-                let dst = self.fresh_temp();
-                self.instrs.push(TacInstr::Call {
-                    dst: Some(dst),
-                    fn_name,
-                    args: lowered_args,
-                });
-                Ok(Operand::Temp(dst))
-            }
-            Expr::Cast(qty, inner, _) => {
-                let _ = resolve_alias(&qty.ty, &self.typedefs);
-                self.lower_expr(inner)
-            }
-            Expr::Assign(lhs, rhs, _) => {
-                let ty = self.expr_type_for_codegen(lhs);
-                let src = self.lower_expr(rhs)?;
-                let dst = self.lower_assignment_target(lhs)?;
-                self.emit_copy(dst.clone(), src, ty)?;
-                Ok(dst)
-            }
-            Expr::CompoundAssign(op, lhs, rhs, _) => {
-                let ty = self.expr_type_for_codegen(lhs);
-                let dst = self.lower_assignment_target(lhs)?;
-                let rhs = self.lower_expr(rhs)?;
-                let temp = self.fresh_temp();
-                self.instrs.push(TacInstr::BinOp {
-                    dst: temp,
-                    op: op.clone(),
-                    lhs: dst.clone(),
-                    rhs,
-                    ty: ty.clone(),
-                });
-                self.emit_copy(dst.clone(), Operand::Temp(temp), ty)?;
-                Ok(dst)
-            }
-            Expr::SizeofType(qty, _) => Ok(Operand::Const(ConstValue::Int(type_size(&qty.ty)?))),
-            Expr::Ternary(cond, then_expr, else_expr, _) => {
-                let cond = self.lower_expr(cond)?;
-                let then_label = self.labels.fresh();
-                let else_label = self.labels.fresh();
-                let end_label = self.labels.fresh();
-                let dst = self.fresh_temp();
-
-                self.instrs.push(TacInstr::CondJump {
-                    cond,
-                    then_label,
-                    else_label,
-                });
-
-                self.instrs.push(TacInstr::Label(then_label));
-                let then_ty = self.expr_type_for_codegen(then_expr);
-                let then_val = self.lower_expr(then_expr)?;
-                self.emit_copy(Operand::Temp(dst), then_val, then_ty)?;
-                self.emit_jump_unless_terminated(end_label);
-
-                self.instrs.push(TacInstr::Label(else_label));
-                let else_ty = self.expr_type_for_codegen(else_expr);
-                let else_val = self.lower_expr(else_expr)?;
-                self.emit_copy(Operand::Temp(dst), else_val, else_ty)?;
-
-                self.instrs.push(TacInstr::Label(end_label));
-                Ok(Operand::Temp(dst))
-            }
-            Expr::Index(arr, idx, _) => {
-                let addr = self.lower_index_address(arr, idx)?;
-                Ok(Operand::Deref(Box::new(addr)))
-            }
-            Expr::Member(obj, access, field, _) => {
-                let addr = self.lower_member_address(obj, access, field)?;
-                Ok(Operand::Deref(Box::new(addr)))
-            }
-            // `sizeof(expr)`: o caso pratico mais comum e `sizeof(variavel)`.
-            // O tipo declarado de identificadores e rastreado em
-            // `var_types` (preenchido a partir de parametros e `VarDecl`);
-            // para qualquer outra forma de expressao ainda nao ha
-            // informacao de tipo disponivel no lowering.
-            Expr::Sizeof(inner, _) => match inner.as_ref() {
-                Expr::Ident(name, _) => {
-                    let ty = self.type_of_var(name).ok_or_else(|| {
-                        codegen_error(
-                            "sizeof(expr): tipo da variavel desconhecido no lowering",
-                            Some("sizeof"),
-                        )
-                    })?;
-                    Ok(Operand::Const(ConstValue::Int(type_size(ty)?)))
-                }
-                _ => Err(codegen_error(
-                    "sizeof(expr) so e suportado para identificadores simples neste backend",
-                    Some("sizeof"),
-                )),
-            },
-        }
-    }
-
-    pub fn lower_stmt(&mut self, stmt: &Stmt) -> LowerResult<()> {
-        self.lower_stmt_with_control(stmt, ControlLabels::default())
-    }
-
-    fn lower_stmt_with_control(&mut self, stmt: &Stmt, control: ControlLabels) -> LowerResult<()> {
-        match stmt {
-            Stmt::Block(stmts, _) => self.with_local_scope(|lowerer| {
-                for stmt in stmts {
-                    lowerer.lower_stmt_with_control(stmt, control)?;
-                }
-                Ok(())
-            }),
-            Stmt::If(cond, then_branch, else_branch, _) => {
-                let cond = self.lower_expr(cond)?;
-                let then_label = self.labels.fresh();
-                let else_label = self.labels.fresh();
-                let end_label = self.labels.fresh();
-
-                self.instrs.push(TacInstr::CondJump {
-                    cond,
-                    then_label,
-                    else_label,
-                });
-
-                self.instrs.push(TacInstr::Label(then_label));
-                self.lower_stmt_with_control(then_branch, control)?;
-                self.emit_jump_unless_terminated(end_label);
-
-                self.instrs.push(TacInstr::Label(else_label));
-                if let Some(else_branch) = else_branch {
-                    self.lower_stmt_with_control(else_branch, control)?;
-                }
-                self.instrs.push(TacInstr::Label(end_label));
-                Ok(())
-            }
-            Stmt::While(cond, body, _) => {
-                let cond_label = self.labels.fresh();
-                let body_label = self.labels.fresh();
-                let end_label = self.labels.fresh();
-
-                self.instrs.push(TacInstr::Label(cond_label));
-                let cond = self.lower_expr(cond)?;
-                self.instrs.push(TacInstr::CondJump {
-                    cond,
-                    then_label: body_label,
-                    else_label: end_label,
-                });
-
-                self.instrs.push(TacInstr::Label(body_label));
-                self.lower_stmt_with_control(
-                    body,
-                    ControlLabels {
-                        break_label: Some(end_label),
-                        continue_label: Some(cond_label),
-                    },
-                )?;
-                self.emit_jump_unless_terminated(cond_label);
-
-                self.instrs.push(TacInstr::Label(end_label));
-                Ok(())
-            }
-            Stmt::For(init, cond, inc, body, _) => self.with_local_scope(|lowerer| {
-                if let Some(init) = init {
-                    lowerer.lower_stmt_with_control(init, control)?;
-                }
-
-                let cond_label = lowerer.labels.fresh();
-                let body_label = lowerer.labels.fresh();
-                let inc_label = inc.as_ref().map(|_| lowerer.labels.fresh());
-                let end_label = lowerer.labels.fresh();
-                let continue_label = inc_label.unwrap_or(cond_label);
-
-                lowerer.instrs.push(TacInstr::Label(cond_label));
-                if let Some(cond) = cond {
-                    let cond = lowerer.lower_expr(cond)?;
-                    lowerer.instrs.push(TacInstr::CondJump {
-                        cond,
-                        then_label: body_label,
-                        else_label: end_label,
-                    });
-                }
-
-                lowerer.instrs.push(TacInstr::Label(body_label));
-                lowerer.lower_stmt_with_control(
-                    body,
-                    ControlLabels {
-                        break_label: Some(end_label),
-                        continue_label: Some(continue_label),
-                    },
-                )?;
-
-                if let Some(inc_label) = inc_label {
-                    lowerer.instrs.push(TacInstr::Label(inc_label));
-                    if let Some(inc) = inc {
-                        lowerer.lower_expr(inc)?;
-                    }
-                }
-                lowerer.emit_jump_unless_terminated(cond_label);
-
-                lowerer.instrs.push(TacInstr::Label(end_label));
-                Ok(())
-            }),
-            Stmt::DoWhile(cond, body, _) => {
-                let body_label = self.labels.fresh();
-                let cond_label = self.labels.fresh();
-                let end_label = self.labels.fresh();
-
-                self.instrs.push(TacInstr::Label(body_label));
-                self.lower_stmt_with_control(
-                    body,
-                    ControlLabels {
-                        break_label: Some(end_label),
-                        continue_label: Some(cond_label),
-                    },
-                )?;
-
-                self.instrs.push(TacInstr::Label(cond_label));
-                let cond = self.lower_expr(cond)?;
-                self.instrs.push(TacInstr::CondJump {
-                    cond,
-                    then_label: body_label,
-                    else_label: end_label,
-                });
-
-                self.instrs.push(TacInstr::Label(end_label));
-                Ok(())
-            }
-            Stmt::Break(_) => {
-                let label = control.break_label.ok_or_else(|| {
-                    codegen_error("break fora de loop/switch nao suportado", Some("break"))
-                })?;
-                self.instrs.push(TacInstr::Jump { label });
-                Ok(())
-            }
-            Stmt::Continue(_) => {
-                let label = control.continue_label.ok_or_else(|| {
-                    codegen_error("continue fora de loop nao suportado", Some("continue"))
-                })?;
-                self.instrs.push(TacInstr::Jump { label });
-                Ok(())
-            }
-            Stmt::ExprStmt(expr, _) => {
-                self.lower_expr(expr)?;
-                Ok(())
-            }
-            Stmt::Return(expr, _) => {
-                let ty = expr.as_ref().map(|expr| self.expr_type_for_codegen(expr));
-                let val = expr
-                    .as_ref()
-                    .map(|expr| self.lower_expr(expr))
-                    .transpose()?;
-                self.instrs.push(TacInstr::Return { val, ty });
-                Ok(())
-            }
-            Stmt::VarDecl(qty, name, init, _) => {
-                self.declare_var_type(name, &qty.ty);
-                if let Some(init) = init {
-                    let ty = resolve_alias(&qty.ty, &self.typedefs);
-                    let src = self.lower_expr(init)?;
-                    self.emit_copy(Operand::Var(name.clone()), src, ty)?;
-                }
-                Ok(())
-            }
-            Stmt::Switch(disc, cases, _) => {
-                let disc_op = self.lower_expr(disc)?;
-                let end_label = self.labels.fresh();
-
-                // Um label por `case`/`default`; serve tanto de alvo da
-                // comparacao quanto de entrada do corpo daquele caso.
-                let case_labels: Vec<LabelId> = cases.iter().map(|_| self.labels.fresh()).collect();
-                let default_index = cases
-                    .iter()
-                    .position(|case| matches!(case.label, SwitchLabel::Default));
-
-                // Cadeia de comparacoes: testa cada `case` (na ordem em que
-                // aparece); `default` nao entra na comparacao, e usado como
-                // fallback ao final da cadeia.
-                for (index, case) in cases.iter().enumerate() {
-                    if let SwitchLabel::Case(case_expr) = &case.label {
-                        let case_val = self.lower_expr(case_expr)?;
-                        let cmp = self.fresh_temp();
-                        self.instrs.push(TacInstr::BinOp {
-                            dst: cmp,
-                            op: BinOp::Eq,
-                            lhs: disc_op.clone(),
-                            rhs: case_val,
-                            ty: Type::Int,
-                        });
-                        let next_test = self.labels.fresh();
-                        self.instrs.push(TacInstr::CondJump {
-                            cond: Operand::Temp(cmp),
-                            then_label: case_labels[index],
-                            else_label: next_test,
-                        });
-                        self.instrs.push(TacInstr::Label(next_test));
-                    }
-                }
-                let fallback_label = default_index.map_or(end_label, |i| case_labels[i]);
-                self.instrs.push(TacInstr::Jump {
-                    label: fallback_label,
-                });
-
-                // Corpo dos casos, em ordem, sem break implicito entre eles
-                // (fallthrough real de C); `break` salta para `end_label`.
-                for (index, case) in cases.iter().enumerate() {
-                    self.instrs.push(TacInstr::Label(case_labels[index]));
-                    for stmt in &case.stmts {
-                        self.lower_stmt_with_control(
-                            stmt,
-                            ControlLabels {
-                                break_label: Some(end_label),
-                                continue_label: control.continue_label,
-                            },
-                        )?;
-                    }
-                }
-
-                self.instrs.push(TacInstr::Label(end_label));
-                Ok(())
-            }
+            scopes: vec![HashMap::new()],
+            declared: HashMap::new(),
+            slots: BTreeMap::new(),
+            statics: Vec::new(),
+            addressed: HashSet::new(),
+            function: String::new(),
+            ret: CType::INT,
+            folding: false,
         }
     }
 
@@ -747,115 +112,986 @@ impl Lowerer {
         self.instrs
     }
 
+    // ── Nomes ───────────────────────────────────────────────────────────────
+
+    fn unique_name(&mut self, name: &str) -> String {
+        let count = self.declared.entry(name.to_string()).or_insert(0);
+        *count += 1;
+        match *count {
+            1 => name.to_string(),
+            n => format!("{name}.{}", n - 1),
+        }
+    }
+
+    fn bind(&mut self, name: &str, binding: Binding) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), binding);
+        }
+    }
+
+    fn declare_local(&mut self, name: &str, ty: &CType) -> LowerResult<Place> {
+        let (size, align) = self.context.types.size_align(ty)?;
+        let unique = self.unique_name(name);
+        if ty.is_aggregate() || self.addressed.contains(name) {
+            self.slots.insert(unique.clone(), Slot { size, align });
+            self.bind(name, Binding::Slot(unique.clone(), ty.clone()));
+            Ok(Place::Memory(Operand::Addr(unique), ty.clone()))
+        } else {
+            self.bind(name, Binding::Register(unique.clone(), ty.clone()));
+            Ok(Place::Register(unique, ty.clone()))
+        }
+    }
+
+    fn scratch_slot(&mut self, ty: &CType) -> LowerResult<Operand> {
+        let (size, align) = self.context.types.size_align(ty)?;
+        let name = self.unique_name("tmp.");
+        self.slots.insert(name.clone(), Slot { size, align });
+        Ok(Operand::Addr(name))
+    }
+
+    fn with_scope<T>(&mut self, lower: impl FnOnce(&mut Self) -> LowerResult<T>) -> LowerResult<T> {
+        self.scopes.push(HashMap::new());
+        let result = lower(self);
+        self.scopes.pop();
+        result
+    }
+
+    // ── Emissão ─────────────────────────────────────────────────────────────
+
+    fn push(&mut self, instr: TacInstr) {
+        self.instrs.push(instr);
+    }
+
     fn fresh_temp(&mut self) -> TempId {
         self.temps.fresh()
     }
 
-    fn lower_prefix(&mut self, op: &PrefixOp, target: &Expr) -> LowerResult<Operand> {
-        let ty = self.expr_type_for_codegen(target);
-        let dst = self.lower_assignment_target(target)?;
-        let temp = self.fresh_temp();
-        self.instrs.push(TacInstr::BinOp {
-            dst: temp,
-            op: prefix_bin_op(op),
-            lhs: dst.clone(),
-            rhs: Operand::Const(ConstValue::Int(1)),
-            ty: ty.clone(),
-        });
-        self.emit_copy(dst.clone(), Operand::Temp(temp), ty)?;
-        Ok(dst)
-    }
-
-    fn lower_postfix(&mut self, op: &PostfixOp, target: &Expr) -> LowerResult<Operand> {
-        let ty = self.expr_type_for_codegen(target);
-        let dst = self.lower_assignment_target(target)?;
-        let old = self.fresh_temp();
-        self.emit_copy(Operand::Temp(old), dst.clone(), ty.clone())?;
-
-        let new = self.fresh_temp();
-        self.instrs.push(TacInstr::BinOp {
-            dst: new,
-            op: postfix_bin_op(op),
-            lhs: dst.clone(),
-            rhs: Operand::Const(ConstValue::Int(1)),
-            ty: ty.clone(),
-        });
-        self.emit_copy(dst, Operand::Temp(new), ty)?;
-        Ok(Operand::Temp(old))
-    }
-
-    fn lower_assignment_target(&mut self, expr: &Expr) -> LowerResult<Operand> {
-        match expr {
-            Expr::Ident(name, _) => {
-                // Atribuicao direta entre structs (`q = p;`) copiaria o
-                // valor inteiro da struct; este backend so move 8 bytes por
-                // `Copy` (todo o resto do codegen trata cada valor como um
-                // unico quadword). Para structs que cabem em 8 bytes isso
-                // ja funciona corretamente de gracas; para maiores,
-                // copiaria so os 8 primeiros bytes silenciosamente —
-                // recusa explicitamente em vez disso.
-                if let Some(ty) = self.type_of_var(name) {
-                    if let Type::Struct(struct_name) = resolve_alias(ty, &self.typedefs) {
-                        let size = self
-                            .struct_layouts
-                            .get(&struct_name)
-                            .map(|l| l.size)
-                            .unwrap_or(8);
-                        if size > 8 {
-                            return Err(codegen_error(
-                                "atribuicao direta entre structs maiores que 8 bytes nao suportada neste backend (copie campo a campo)",
-                                Some("assign"),
-                            ));
-                        }
-                    }
-                }
-                Ok(self.operand_for_var(name))
-            }
-            // `*p` como destino (`*p = x;`, `*p += 1;`, `(*p)++` etc.): o
-            // ponteiro em si e um rvalue comum, mas o destino da escrita e o
-            // endereco para o qual ele aponta.
-            Expr::Unary(UnOp::Deref, inner, _) => {
-                let ptr = self.lower_expr(inner)?;
-                Ok(Operand::Deref(Box::new(ptr)))
-            }
-            // `arr[i] = x;` (com `arr` ponteiro): mesmo enderecamento usado
-            // na leitura, via `lower_index_address`.
-            Expr::Index(arr, idx, _) => {
-                let addr = self.lower_index_address(arr, idx)?;
-                Ok(Operand::Deref(Box::new(addr)))
-            }
-            // `obj.campo = x;` / `obj->campo = x;`: mesmo enderecamento
-            // usado na leitura, via `lower_member_address`.
-            Expr::Member(obj, access, field, _) => {
-                let addr = self.lower_member_address(obj, access, field)?;
-                Ok(Operand::Deref(Box::new(addr)))
-            }
-            _ => Err(codegen_error(
-                "destino de atribuicao nao suportado no lowering",
-                Some("assign"),
-            )),
-        }
-    }
-
-    fn emit_copy(&mut self, dst: Operand, src: Operand, ty: Type) -> LowerResult<()> {
-        match dst {
-            Operand::Temp(_) | Operand::Var(_) | Operand::Global(_) | Operand::Deref(_) => {
-                self.instrs.push(TacInstr::Copy { dst, src, ty });
-                Ok(())
-            }
-            Operand::Const(_) => Err(codegen_error(
-                "constante nao pode ser destino de copia",
-                Some("copy"),
-            )),
-        }
-    }
-
-    fn emit_jump_unless_terminated(&mut self, label: LabelId) {
+    fn jump_unless_terminated(&mut self, label: LabelId) {
         if !matches!(
             self.instrs.last(),
             Some(TacInstr::Jump { .. } | TacInstr::Return { .. })
         ) {
-            self.instrs.push(TacInstr::Jump { label });
+            self.push(TacInstr::Jump { label });
+        }
+    }
+
+    fn binop(&mut self, op: BinOp, lhs: Operand, rhs: Operand, ty: Ty) -> Operand {
+        if self.folding {
+            if let Some(value) = fold_binop(&op, &lhs, &rhs, ty) {
+                return Operand::Const(value);
+            }
+        }
+        let dst = self.fresh_temp();
+        self.push(TacInstr::BinOp {
+            dst,
+            op,
+            lhs,
+            rhs,
+            ty,
+        });
+        Operand::Temp(dst)
+    }
+
+    fn unop(&mut self, op: UnOp, src: Operand, ty: Ty) -> Operand {
+        if self.folding {
+            if let Some(value) = fold_unop(&op, &src, ty) {
+                return Operand::Const(value);
+            }
+        }
+        let dst = self.fresh_temp();
+        self.push(TacInstr::UnOp { dst, op, src, ty });
+        Operand::Temp(dst)
+    }
+
+    /// Converte entre tipos de máquina. Alargar dentro de 32 bits não custa nada:
+    /// valores pequenos já vivem estendidos no registrador.
+    fn convert(&mut self, src: Operand, from: Ty, to: Ty) -> Operand {
+        if from == to {
+            return src;
+        }
+        if let Operand::Const(value) = &src {
+            if let Some(value) = fold_cast(value, from, to) {
+                return Operand::Const(value);
+            }
+        }
+        let widens = !from.is_float()
+            && !to.is_float()
+            && to.size() <= 4
+            && from.size() < to.size()
+            && (to.is_signed() || !from.is_signed());
+        if widens {
+            return src;
+        }
+        let dst = self.fresh_temp();
+        self.push(TacInstr::Cast { dst, src, from, to });
+        Operand::Temp(dst)
+    }
+
+    fn convert_value(&mut self, (src, from): Value, to: &CType) -> LowerResult<Operand> {
+        match (&from, to) {
+            (CType::Struct(a), CType::Struct(b)) if a == b => Ok(src),
+            (CType::Struct(_) | CType::Void, _) | (_, CType::Struct(_) | CType::Void) => Err(
+                codegen_error("conversao entre tipos incompativeis", "convert"),
+            ),
+            (from, CType::Bool) if *from != CType::Bool => Ok(self.is_true(src, from.machine())),
+            _ => Ok(self.convert(src, from.machine(), to.machine())),
+        }
+    }
+
+    /// `valor != 0`, como 0 ou 1.
+    fn is_true(&mut self, src: Operand, ty: Ty) -> Operand {
+        self.binop(BinOp::Neq, src, zero(ty), ty)
+    }
+
+    /// Soma um deslocamento constante a um endereço.
+    fn offset(&mut self, base: Operand, offset: i64) -> Operand {
+        if offset == 0 {
+            return base;
+        }
+        self.binop(BinOp::Add, base, int(offset), Ty::PTR)
+    }
+
+    /// Soma `index` elementos de `size` bytes a um endereço.
+    fn element_address(
+        &mut self,
+        base: Operand,
+        (index, ty): Value,
+        size: i64,
+        op: BinOp,
+    ) -> LowerResult<Operand> {
+        if !ty.is_arithmetic() || ty.machine().is_float() {
+            return Err(codegen_error("indice precisa ser inteiro", "index"));
+        }
+        let index = self.convert(index, ty.machine(), Ty::I64);
+        let bytes = match index {
+            Operand::Const(ConstValue::Int(value)) => int(value.wrapping_mul(size)),
+            index if size == 1 => index,
+            index => self.binop(BinOp::Mul, index, int(size), Ty::I64),
+        };
+        if bytes == int(0) {
+            return Ok(base);
+        }
+        Ok(self.binop(op, base, bytes, Ty::PTR))
+    }
+
+    // ── Lugares ─────────────────────────────────────────────────────────────
+
+    fn place(&mut self, expr: &Expr) -> LowerResult<Place> {
+        match expr {
+            Expr::Ident(name, _) => {
+                let binding = self.scopes.iter().rev().find_map(|scope| scope.get(name));
+                Ok(match binding.cloned() {
+                    Some(Binding::Register(name, ty)) => Place::Register(name, ty),
+                    Some(Binding::Slot(name, ty)) => Place::Memory(Operand::Addr(name), ty),
+                    Some(Binding::Static(name, ty)) => Place::Memory(Operand::Global(name), ty),
+                    None => match self.context.globals.get(name) {
+                        Some(ty) => Place::Memory(Operand::Global(name.clone()), ty.clone()),
+                        None => Place::Register(name.clone(), CType::INT),
+                    },
+                })
+            }
+            Expr::Unary(UnOp::Deref, inner, _) => match self.rvalue(inner)? {
+                (address, CType::Pointer(ty)) => Ok(Place::Memory(address, *ty)),
+                _ => Err(codegen_error("deref de valor que nao e ponteiro", "deref")),
+            },
+            Expr::Index(array, index, _) => {
+                let mut base = self.rvalue(array)?;
+                let mut index = self.rvalue(index)?;
+                if matches!(index.1, CType::Pointer(_)) {
+                    std::mem::swap(&mut base, &mut index);
+                }
+                let (base, CType::Pointer(element)) = base else {
+                    return Err(codegen_error(
+                        "indexacao de valor que nao e ponteiro nem array",
+                        "index",
+                    ));
+                };
+                let size = self.context.types.size(&element)?;
+                let address = self.element_address(base, index, size, BinOp::Add)?;
+                Ok(Place::Memory(address, *element))
+            }
+            Expr::Member(object, access, field, _) => {
+                let (base, ty) = self.rvalue(object)?;
+                let name = match (access, ty) {
+                    (MemberAccess::Direct, CType::Struct(name)) => name,
+                    (MemberAccess::Pointer, CType::Pointer(inner)) => match *inner {
+                        CType::Struct(name) => name,
+                        _ => return Err(codegen_error("'->' em quem nao aponta struct", "member")),
+                    },
+                    _ => {
+                        return Err(codegen_error(
+                            "acesso a campo de quem nao e struct",
+                            "member",
+                        ))
+                    }
+                };
+                let context = Rc::clone(&self.context);
+                let layout = context.types.layout(&name)?;
+                let field = layout
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *field)
+                    .ok_or_else(|| {
+                        codegen_error(format!("struct '{name}' nao tem '{field}'"), "member")
+                    })?;
+                let address = self.offset(base, field.offset);
+                Ok(Place::Memory(address, field.ty.clone()))
+            }
+            _ => Err(codegen_error(
+                "esta expressao nao tem endereco para ler ou escrever",
+                "lvalue",
+            )),
+        }
+    }
+
+    /// Lê um lugar. Arrays decaem para ponteiro; structs valem o endereço delas.
+    fn load(&mut self, place: &Place) -> Value {
+        match place {
+            Place::Register(name, ty) => (Operand::Var(name.clone()), ty.clone()),
+            Place::Memory(address, CType::Array(element, _)) => {
+                (address.clone(), CType::Pointer(element.clone()))
+            }
+            Place::Memory(address, ty @ CType::Struct(_)) => (address.clone(), ty.clone()),
+            Place::Memory(address, ty) => {
+                let dst = self.fresh_temp();
+                self.push(TacInstr::Load {
+                    dst,
+                    addr: address.clone(),
+                    ty: ty.machine(),
+                });
+                (Operand::Temp(dst), ty.clone())
+            }
+        }
+    }
+
+    /// Converte `value` para o tipo do lugar, grava, e devolve o valor gravado.
+    fn store(&mut self, place: &Place, value: Value) -> LowerResult<Value> {
+        let (Place::Register(_, ty) | Place::Memory(_, ty)) = place;
+        if matches!(ty, CType::Array(..)) {
+            return Err(codegen_error("um array nao pode ser atribuido", "assign"));
+        }
+        let src = self.convert_value(value, ty)?;
+        match place {
+            Place::Register(name, _) => self.push(TacInstr::Copy {
+                dst: Operand::Var(name.clone()),
+                src: src.clone(),
+                ty: ty.machine(),
+            }),
+            Place::Memory(address, CType::Struct(_)) => {
+                let size = self.context.types.size(ty)?;
+                self.push(TacInstr::CopyBlock {
+                    dst: address.clone(),
+                    src,
+                    size,
+                });
+                return Ok((address.clone(), ty.clone()));
+            }
+            Place::Memory(address, _) => self.push(TacInstr::Store {
+                addr: address.clone(),
+                src: src.clone(),
+                ty: ty.machine(),
+            }),
+        }
+        Ok((src, ty.clone()))
+    }
+
+    // ── Expressões ──────────────────────────────────────────────────────────
+
+    pub fn lower_expr(&mut self, expr: &Expr) -> LowerResult<Operand> {
+        self.rvalue(expr).map(|(operand, _)| operand)
+    }
+
+    fn rvalue(&mut self, expr: &Expr) -> LowerResult<Value> {
+        match expr {
+            Expr::Literal(literal, _) => Ok(match literal {
+                Literal::Int(value) if i32::try_from(*value).is_ok() => (int(*value), CType::INT),
+                Literal::Int(value) => (int(*value), CType::Scalar(Ty::I64)),
+                Literal::Char(c) => (int(char_value(*c)), CType::INT),
+                Literal::Double(value) => (
+                    Operand::Const(ConstValue::Double(*value)),
+                    CType::Scalar(Ty::F64),
+                ),
+                Literal::String(text) => (
+                    Operand::Const(ConstValue::String(text.clone())),
+                    CType::Pointer(Box::new(CType::Scalar(Ty::I8))),
+                ),
+            }),
+            Expr::Ident(name, _) => {
+                let is_local = self.scopes.iter().any(|scope| scope.contains_key(name));
+                match self.context.enums.get(name) {
+                    Some(value) if !is_local => Ok((int(*value), CType::INT)),
+                    _ => {
+                        let place = self.place(expr)?;
+                        Ok(self.load(&place))
+                    }
+                }
+            }
+            Expr::Unary(UnOp::Deref, ..) | Expr::Index(..) | Expr::Member(..) => {
+                let place = self.place(expr)?;
+                Ok(self.load(&place))
+            }
+            Expr::Unary(UnOp::AddrOf, inner, _) => match self.place(inner)? {
+                Place::Memory(address, ty) => Ok((address, CType::Pointer(Box::new(ty)))),
+                Place::Register(..) => Err(codegen_error("endereco de registrador", "addr")),
+            },
+            Expr::Unary(op, inner, _) => {
+                let (src, ty) = self.rvalue(inner)?;
+                if *op == UnOp::Not {
+                    let truth = if ty.machine().size() == 8 || ty.machine().is_float() {
+                        self.is_true(src, ty.machine())
+                    } else {
+                        src
+                    };
+                    return Ok((self.unop(UnOp::Not, truth, Ty::I32), CType::INT));
+                }
+                if !ty.is_arithmetic() {
+                    return Err(codegen_error("operador unario em ponteiro", "unary"));
+                }
+                let promoted = promote(ty.machine());
+                let src = self.convert(src, ty.machine(), promoted);
+                Ok((
+                    self.unop(op.clone(), src, promoted),
+                    CType::Scalar(promoted),
+                ))
+            }
+            Expr::Binary(lhs, op @ (BinOp::And | BinOp::Or), rhs, _) => {
+                self.logical(expr, lhs, op, rhs)
+            }
+            Expr::Binary(lhs, op, rhs, _) => {
+                let lhs = self.rvalue(lhs)?;
+                let rhs = self.rvalue(rhs)?;
+                self.arithmetic(op, lhs, rhs)
+            }
+            Expr::Assign(target, value, _) => {
+                let value = self.rvalue(value)?;
+                let place = self.place(target)?;
+                self.store(&place, value)
+            }
+            Expr::CompoundAssign(op, target, value, _) => {
+                let place = self.place(target)?;
+                let value = self.rvalue(value)?;
+                let old = self.load(&place);
+                let new = self.arithmetic(op, old, value)?;
+                self.store(&place, new)
+            }
+            Expr::Prefix(op, target, _) => {
+                let place = self.place(target)?;
+                let old = self.load(&place);
+                let op = if matches!(op, crate::common::ast::expr::PrefixOp::Inc) {
+                    BinOp::Add
+                } else {
+                    BinOp::Sub
+                };
+                let new = self.arithmetic(&op, old, (int(1), CType::INT))?;
+                self.store(&place, new)
+            }
+            Expr::Postfix(op, target, _) => {
+                let place = self.place(target)?;
+                let (value, ty) = self.load(&place);
+                // Uma variável em registrador muda logo abaixo: guarda o valor.
+                let old = if matches!(place, Place::Register(..)) {
+                    let saved = self.fresh_temp();
+                    self.push(TacInstr::Copy {
+                        dst: Operand::Temp(saved),
+                        src: value,
+                        ty: ty.machine(),
+                    });
+                    Operand::Temp(saved)
+                } else {
+                    value
+                };
+                let op = if matches!(op, crate::common::ast::expr::PostfixOp::Inc) {
+                    BinOp::Add
+                } else {
+                    BinOp::Sub
+                };
+                let new = self.arithmetic(&op, (old.clone(), ty.clone()), (int(1), CType::INT))?;
+                self.store(&place, new)?;
+                Ok((old, ty))
+            }
+            Expr::Cast(qty, inner, _) => {
+                let value = self.rvalue(inner)?;
+                let to = self.context.types.resolve(qty)?;
+                if to == CType::Void {
+                    return Ok((int(0), CType::Void));
+                }
+                Ok((self.convert_value(value, &to)?, to))
+            }
+            Expr::Comma(first, second, _) => {
+                self.rvalue(first)?;
+                self.rvalue(second)
+            }
+            Expr::Ternary(cond, then, other, _) => self.ternary(cond, then, other),
+            Expr::Call(callee, args, _) => self.call(callee, args),
+            Expr::SizeofType(qty, _) => {
+                let ty = self.context.types.resolve(qty)?;
+                let size = self.context.types.size(&ty)?;
+                Ok((int(size), CType::Scalar(Ty::U64)))
+            }
+            Expr::Sizeof(inner, _) => {
+                let size = self.size_of_expr(inner)?;
+                Ok((int(size), CType::Scalar(Ty::U64)))
+            }
+            Expr::InitList(..) => Err(codegen_error("{...} so vale em declaracoes", "init")),
+        }
+    }
+
+    /// `sizeof expr`: só o tipo interessa, então o código gerado é descartado.
+    fn size_of_expr(&mut self, expr: &Expr) -> LowerResult<i64> {
+        let emitted = self.instrs.len();
+        let ty = match expr {
+            Expr::Literal(Literal::String(text), _) => {
+                return Ok(c_bytes(text).len() as i64 + 1);
+            }
+            Expr::Ident(name, _) if self.context.enums.contains_key(name) => CType::INT,
+            Expr::Ident(..) | Expr::Index(..) | Expr::Member(..) | Expr::Unary(UnOp::Deref, ..) => {
+                let (Place::Register(_, ty) | Place::Memory(_, ty)) = self.place(expr)?;
+                ty
+            }
+            _ => self.rvalue(expr)?.1,
+        };
+        self.instrs.truncate(emitted);
+        self.context.types.size(&ty)
+    }
+
+    /// Operação binária sobre valores já calculados, com as conversões de C.
+    fn arithmetic(&mut self, op: &BinOp, lhs: Value, rhs: Value) -> LowerResult<Value> {
+        let comparison = eval::is_comparison(op);
+        match (&lhs.1, &rhs.1) {
+            (CType::Pointer(element), CType::Pointer(_)) if *op == BinOp::Sub => {
+                let size = self.context.types.size(element)?;
+                let bytes = self.binop(BinOp::Sub, lhs.0, rhs.0, Ty::I64);
+                let count = if size == 1 {
+                    bytes
+                } else {
+                    self.binop(BinOp::Div, bytes, int(size), Ty::I64)
+                };
+                return Ok((count, CType::Scalar(Ty::I64)));
+            }
+            (CType::Pointer(_), _) | (_, CType::Pointer(_)) if comparison => {
+                let a = self.convert(lhs.0, lhs.1.machine(), Ty::PTR);
+                let b = self.convert(rhs.0, rhs.1.machine(), Ty::PTR);
+                return Ok((self.binop(op.clone(), a, b, Ty::PTR), CType::INT));
+            }
+            (CType::Pointer(element), _) if matches!(op, BinOp::Add | BinOp::Sub) => {
+                let size = self.context.types.size(element)?;
+                let address = self.element_address(lhs.0, rhs, size, op.clone())?;
+                return Ok((address, lhs.1));
+            }
+            (_, CType::Pointer(element)) if *op == BinOp::Add => {
+                let size = self.context.types.size(element)?;
+                let address = self.element_address(rhs.0, lhs, size, BinOp::Add)?;
+                return Ok((address, rhs.1));
+            }
+            (a, b) if !a.is_arithmetic() || !b.is_arithmetic() => {
+                return Err(codegen_error(
+                    "operacao invalida entre estes tipos",
+                    "binary",
+                ));
+            }
+            _ => {}
+        }
+
+        let (a, b) = (lhs.1.machine(), rhs.1.machine());
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            // O tipo do deslocamento é só o do operando esquerdo.
+            let ty = promote(a);
+            let value = self.convert(lhs.0, a, ty);
+            let amount = self.convert(rhs.0, b, ty);
+            return Ok((self.binop(op.clone(), value, amount, ty), CType::Scalar(ty)));
+        }
+        let ty = common_type(a, b);
+        if ty.is_float()
+            && matches!(
+                op,
+                BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+            )
+        {
+            return Err(codegen_error(
+                "operacao inteira em ponto flutuante",
+                "binary",
+            ));
+        }
+        let lhs = self.convert(lhs.0, a, ty);
+        let rhs = self.convert(rhs.0, b, ty);
+        let result = self.binop(op.clone(), lhs, rhs, ty);
+        let ty = if comparison {
+            CType::INT
+        } else {
+            CType::Scalar(ty)
+        };
+        Ok((result, ty))
+    }
+
+    /// `&&` e `||` como valor: o lado direito só roda se precisar.
+    fn logical(&mut self, whole: &Expr, lhs: &Expr, op: &BinOp, rhs: &Expr) -> LowerResult<Value> {
+        if self.folding {
+            let left = self.constant_truth(lhs)?;
+            let value = match op {
+                BinOp::And => left && self.constant_truth(rhs)?,
+                _ => left || self.constant_truth(rhs)?,
+            };
+            return Ok((int(value as i64), CType::INT));
+        }
+
+        let then_label = self.labels.fresh();
+        let else_label = self.labels.fresh();
+        let end_label = self.labels.fresh();
+        let dst = self.fresh_temp();
+        self.condition(whole, then_label, else_label)?;
+        for (label, value) in [(then_label, 1), (else_label, 0)] {
+            self.push(TacInstr::Label(label));
+            self.push(TacInstr::Copy {
+                dst: Operand::Temp(dst),
+                src: int(value),
+                ty: Ty::I32,
+            });
+            if value == 1 {
+                self.push(TacInstr::Jump { label: end_label });
+            }
+        }
+        self.push(TacInstr::Label(end_label));
+        Ok((Operand::Temp(dst), CType::INT))
+    }
+
+    fn constant_truth(&mut self, expr: &Expr) -> LowerResult<bool> {
+        let (value, ty) = self.rvalue(expr)?;
+        match self.is_true(value, ty.machine()) {
+            Operand::Const(ConstValue::Int(value)) => Ok(value != 0),
+            _ => Err(codegen_error("a expressao precisa ser constante", "const")),
+        }
+    }
+
+    /// Desvia para `then_label` ou `else_label` conforme o valor de `expr`.
+    fn condition(
+        &mut self,
+        expr: &Expr,
+        then_label: LabelId,
+        else_label: LabelId,
+    ) -> LowerResult<()> {
+        match expr {
+            Expr::Unary(UnOp::Not, inner, _) => self.condition(inner, else_label, then_label),
+            Expr::Binary(lhs, op @ (BinOp::And | BinOp::Or), rhs, _) => {
+                let next = self.labels.fresh();
+                if *op == BinOp::And {
+                    self.condition(lhs, next, else_label)?;
+                } else {
+                    self.condition(lhs, then_label, next)?;
+                }
+                self.push(TacInstr::Label(next));
+                self.condition(rhs, then_label, else_label)
+            }
+            _ => {
+                let (value, ty) = self.rvalue(expr)?;
+                if matches!(ty, CType::Struct(_) | CType::Void) {
+                    return Err(codegen_error("condicao precisa ser escalar", "cond"));
+                }
+                let machine = ty.machine();
+                let cond = if machine.is_float() || machine.size() == 8 {
+                    self.is_true(value, machine)
+                } else {
+                    value
+                };
+                self.push(TacInstr::CondJump {
+                    cond,
+                    then_label,
+                    else_label,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn ternary(&mut self, cond: &Expr, then: &Expr, other: &Expr) -> LowerResult<Value> {
+        if self.folding {
+            let branch = if self.constant_truth(cond)? {
+                then
+            } else {
+                other
+            };
+            return self.rvalue(branch);
+        }
+
+        let then_label = self.labels.fresh();
+        let else_label = self.labels.fresh();
+        let end_label = self.labels.fresh();
+        self.condition(cond, then_label, else_label)?;
+
+        self.push(TacInstr::Label(then_label));
+        let then_value = self.rvalue(then)?;
+        let then_end = self.instrs.len();
+        self.push(TacInstr::Label(else_label));
+        let else_value = self.rvalue(other)?;
+
+        let ty = match (&then_value.1, &else_value.1) {
+            (CType::Void, _) | (_, CType::Void) => CType::Void,
+            (a, b) if a.is_arithmetic() && b.is_arithmetic() => {
+                CType::Scalar(common_type(a.machine(), b.machine()))
+            }
+            // `p ? p : 0`: vale o tipo do lado que é ponteiro.
+            (a, b) if a.is_arithmetic() => b.clone(),
+            (a, _) => a.clone(),
+        };
+        let dst = self.fresh_temp();
+        if ty != CType::Void {
+            self.select_branch(dst, else_value, &ty)?;
+        }
+        self.push(TacInstr::Label(end_label));
+
+        // O tipo comum só é conhecido depois do segundo ramo; o fim do primeiro
+        // é gerado agora e encaixado no lugar dele.
+        let tail = std::mem::take(&mut self.instrs);
+        if ty != CType::Void {
+            self.select_branch(dst, then_value, &ty)?;
+        }
+        self.push(TacInstr::Jump { label: end_label });
+        let then_tail = std::mem::replace(&mut self.instrs, tail);
+        self.instrs.splice(then_end..then_end, then_tail);
+        Ok((Operand::Temp(dst), ty))
+    }
+
+    fn select_branch(&mut self, dst: TempId, value: Value, ty: &CType) -> LowerResult<()> {
+        let src = self.convert_value(value, ty)?;
+        self.push(TacInstr::Copy {
+            dst: Operand::Temp(dst),
+            src,
+            ty: ty.machine(),
+        });
+        Ok(())
+    }
+
+    fn call(&mut self, callee: &Expr, args: &[Expr]) -> LowerResult<Value> {
+        let Expr::Ident(name, _) = callee else {
+            return Err(codegen_error("chamada por ponteiro nao suportada", "call"));
+        };
+        let signature = match self.context.functions.get(name) {
+            Some(signature) => Some(signature.clone()),
+            None => match libc::lookup(name) {
+                Some(function) => {
+                    let types = &self.context.types;
+                    let params = function.params.iter().map(|p| types.resolve(p));
+                    Some(Signature {
+                        ret: types.resolve(&function.ret)?,
+                        params: params.collect::<LowerResult<_>>()?,
+                    })
+                }
+                None => None,
+            },
+        };
+
+        let mut operands = Vec::with_capacity(args.len() + 1);
+        let mut arg_tys = Vec::with_capacity(args.len() + 1);
+        let ret = signature.as_ref().map_or(CType::INT, |s| s.ret.clone());
+        let mut returned = None;
+        if matches!(ret, CType::Struct(_)) {
+            let slot = self.scratch_slot(&ret)?;
+            operands.push(slot.clone());
+            arg_tys.push(Ty::PTR);
+            returned = Some(slot);
+        }
+        for (index, arg) in args.iter().enumerate() {
+            let value = self.rvalue(arg)?;
+            let param = signature.as_ref().and_then(|s| s.params.get(index));
+            let to = match param {
+                Some(param) => param.clone(),
+                // Argumento variádico: float vira double, inteiros são promovidos.
+                None if value.1.is_arithmetic() => CType::Scalar(match value.1.machine() {
+                    Ty::F32 => Ty::F64,
+                    other => promote(other),
+                }),
+                None => value.1.clone(),
+            };
+            operands.push(self.convert_value(value, &to)?);
+            arg_tys.push(to.machine());
+        }
+
+        let has_value = returned.is_none() && ret != CType::Void;
+        let dst = has_value.then(|| self.fresh_temp());
+        self.push(TacInstr::Call {
+            dst,
+            fn_name: name.clone(),
+            args: operands,
+            arg_tys,
+            ret: has_value.then(|| ret.machine()),
+        });
+        let value = returned.or(dst.map(Operand::Temp)).unwrap_or(int(0));
+        Ok((value, ret))
+    }
+
+    // ── Comandos ────────────────────────────────────────────────────────────
+
+    pub fn lower_stmt(&mut self, stmt: &Stmt) -> LowerResult<()> {
+        self.statement(stmt, ControlLabels::default())
+    }
+
+    fn statement(&mut self, stmt: &Stmt, control: ControlLabels) -> LowerResult<()> {
+        match stmt {
+            Stmt::Block(stmts, _) => {
+                self.with_scope(|l| stmts.iter().try_for_each(|s| l.statement(s, control)))
+            }
+            Stmt::DeclList(decls, _) => decls.iter().try_for_each(|d| self.statement(d, control)),
+            Stmt::VarDecl(qty, name, init, _) => {
+                let ty = self.context.types.resolve(qty)?;
+                let place = self.declare_local(name, &ty)?;
+                match (init, place) {
+                    (None, _) => Ok(()),
+                    (Some(init), Place::Memory(address, ty)) => {
+                        if ty.is_aggregate() && !self.fills(&ty, init)? {
+                            let size = self.context.types.size(&ty)?;
+                            self.push(TacInstr::ZeroBlock {
+                                addr: address.clone(),
+                                size,
+                            });
+                        }
+                        self.initialize(address, &ty, init)
+                    }
+                    (Some(init), place) => {
+                        let value = self.rvalue(single_item(init))?;
+                        self.store(&place, value).map(|_| ())
+                    }
+                }
+            }
+            Stmt::StaticDecl(decl, _) => {
+                let Stmt::VarDecl(qty, name, init, _) = decl.as_ref() else {
+                    return Err(codegen_error("static so vale em variaveis", "static"));
+                };
+                let ty = self.context.types.resolve(qty)?;
+                let unique = self.unique_name(name);
+                let symbol = format!("{}.{unique}", self.function);
+                self.bind(name, Binding::Static(symbol.clone(), ty.clone()));
+                let global = static_object(&self.context, symbol, &ty, init.as_ref())?;
+                self.statics.push(global);
+                Ok(())
+            }
+            Stmt::If(cond, then, other, _) => {
+                let then_label = self.labels.fresh();
+                let else_label = self.labels.fresh();
+                let end_label = self.labels.fresh();
+                self.condition(cond, then_label, else_label)?;
+                self.push(TacInstr::Label(then_label));
+                self.statement(then, control)?;
+                self.jump_unless_terminated(end_label);
+                self.push(TacInstr::Label(else_label));
+                if let Some(other) = other {
+                    self.statement(other, control)?;
+                }
+                self.push(TacInstr::Label(end_label));
+                Ok(())
+            }
+            Stmt::While(cond, body, _) => {
+                let cond_label = self.labels.fresh();
+                let body_label = self.labels.fresh();
+                let end_label = self.labels.fresh();
+                self.push(TacInstr::Label(cond_label));
+                self.condition(cond, body_label, end_label)?;
+                self.push(TacInstr::Label(body_label));
+                self.statement(body, loop_labels(end_label, cond_label))?;
+                self.jump_unless_terminated(cond_label);
+                self.push(TacInstr::Label(end_label));
+                Ok(())
+            }
+            Stmt::DoWhile(cond, body, _) => {
+                let body_label = self.labels.fresh();
+                let cond_label = self.labels.fresh();
+                let end_label = self.labels.fresh();
+                self.push(TacInstr::Label(body_label));
+                self.statement(body, loop_labels(end_label, cond_label))?;
+                self.push(TacInstr::Label(cond_label));
+                self.condition(cond, body_label, end_label)?;
+                self.push(TacInstr::Label(end_label));
+                Ok(())
+            }
+            Stmt::For(init, cond, step, body, _) => self.with_scope(|l| {
+                if let Some(init) = init {
+                    l.statement(init, control)?;
+                }
+                let cond_label = l.labels.fresh();
+                let body_label = l.labels.fresh();
+                let step_label = l.labels.fresh();
+                let end_label = l.labels.fresh();
+                l.push(TacInstr::Label(cond_label));
+                if let Some(cond) = cond {
+                    l.condition(cond, body_label, end_label)?;
+                }
+                l.push(TacInstr::Label(body_label));
+                l.statement(body, loop_labels(end_label, step_label))?;
+                l.push(TacInstr::Label(step_label));
+                if let Some(step) = step {
+                    l.rvalue(step)?;
+                }
+                l.push(TacInstr::Jump { label: cond_label });
+                l.push(TacInstr::Label(end_label));
+                Ok(())
+            }),
+            Stmt::Switch(value, cases, _) => self.switch(value, cases, control),
+            Stmt::Break(_) => match control.break_label {
+                Some(label) => {
+                    self.push(TacInstr::Jump { label });
+                    Ok(())
+                }
+                None => Err(codegen_error("break fora de loop ou switch", "break")),
+            },
+            Stmt::Continue(_) => match control.continue_label {
+                Some(label) => {
+                    self.push(TacInstr::Jump { label });
+                    Ok(())
+                }
+                None => Err(codegen_error("continue fora de loop", "continue")),
+            },
+            Stmt::ExprStmt(expr, _) => self.rvalue(expr).map(|_| ()),
+            Stmt::Return(None, _) => {
+                self.push(TacInstr::Return {
+                    val: None,
+                    ty: None,
+                });
+                Ok(())
+            }
+            Stmt::Return(Some(expr), _) => {
+                let value = self.rvalue(expr)?;
+                let ret = self.ret.clone();
+                let val = self.convert_value(value, &ret)?;
+                if matches!(ret, CType::Struct(_)) {
+                    let size = self.context.types.size(&ret)?;
+                    self.push(TacInstr::CopyBlock {
+                        dst: Operand::Var(RETURN_POINTER.to_string()),
+                        src: val,
+                        size,
+                    });
+                    self.push(TacInstr::Return {
+                        val: None,
+                        ty: None,
+                    });
+                } else {
+                    self.push(TacInstr::Return {
+                        val: Some(val),
+                        ty: Some(ret.machine()),
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn switch(
+        &mut self,
+        value: &Expr,
+        cases: &[SwitchCase],
+        control: ControlLabels,
+    ) -> LowerResult<()> {
+        let (value, ty) = self.rvalue(value)?;
+        if !ty.is_arithmetic() || ty.machine().is_float() {
+            return Err(codegen_error("switch precisa de um inteiro", "switch"));
+        }
+        let promoted = promote(ty.machine());
+        let value = self.convert(value, ty.machine(), promoted);
+        let end_label = self.labels.fresh();
+        let labels: Vec<LabelId> = cases.iter().map(|_| self.labels.fresh()).collect();
+
+        let mut fallback = end_label;
+        for (case, label) in cases.iter().zip(&labels) {
+            let expr = match &case.label {
+                SwitchLabel::Case(expr) => expr,
+                SwitchLabel::Default => {
+                    fallback = *label;
+                    continue;
+                }
+            };
+            let constant = constant_int(&self.context, expr)?;
+            let cond = self.binop(
+                BinOp::Eq,
+                value.clone(),
+                int(promoted.wrap(constant)),
+                promoted,
+            );
+            let next = self.labels.fresh();
+            self.push(TacInstr::CondJump {
+                cond,
+                then_label: *label,
+                else_label: next,
+            });
+            self.push(TacInstr::Label(next));
+        }
+        self.push(TacInstr::Jump { label: fallback });
+
+        // Os corpos vêm em sequência: sem `break`, um caso cai no seguinte.
+        let control = ControlLabels {
+            break_label: Some(end_label),
+            ..control
+        };
+        self.with_scope(|l| {
+            for (case, label) in cases.iter().zip(&labels) {
+                l.push(TacInstr::Label(*label));
+                for stmt in &case.stmts {
+                    l.statement(stmt, control)?;
+                }
+            }
+            Ok(())
+        })?;
+        self.push(TacInstr::Label(end_label));
+        Ok(())
+    }
+
+    // ── Inicialização de agregados ──────────────────────────────────────────
+
+    /// O inicializador escreve todos os bytes do objeto? Se não, o resto precisa
+    /// ser zerado antes.
+    fn fills(&self, ty: &CType, init: &Expr) -> LowerResult<bool> {
+        Ok(match (ty, init) {
+            (CType::Array(element, len), Expr::InitList(items, _)) => {
+                if (items.len() as i64) < *len {
+                    return Ok(false);
+                }
+                for item in items {
+                    if !self.fills(element, item)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            // Pode haver folga entre campos; zerar sai barato e é previsível.
+            (CType::Struct(_), Expr::InitList(..)) => false,
+            (CType::Array(_, len), Expr::Literal(Literal::String(text), _)) => {
+                c_bytes(text).len() as i64 + 1 >= *len
+            }
+            _ => true,
+        })
+    }
+
+    fn initialize(&mut self, address: Operand, ty: &CType, init: &Expr) -> LowerResult<()> {
+        match (ty, init) {
+            (CType::Array(element, len), Expr::Literal(Literal::String(text), _))
+                if element.machine().size() == 1 =>
+            {
+                let size = (c_bytes(text).len() as i64 + 1).min(*len);
+                self.push(TacInstr::CopyBlock {
+                    dst: address,
+                    src: Operand::Const(ConstValue::String(text.clone())),
+                    size,
+                });
+                Ok(())
+            }
+            (CType::Array(element, _), Expr::InitList(items, _)) => {
+                let size = self.context.types.size(element)?;
+                for (index, item) in items.iter().enumerate() {
+                    let part = self.offset(address.clone(), index as i64 * size);
+                    self.initialize(part, element, item)?;
+                }
+                Ok(())
+            }
+            (CType::Struct(name), Expr::InitList(items, _)) => {
+                let context = Rc::clone(&self.context);
+                for (field, item) in context.types.layout(name)?.fields.iter().zip(items) {
+                    let part = self.offset(address.clone(), field.offset);
+                    self.initialize(part, &field.ty, item)?;
+                }
+                Ok(())
+            }
+            (CType::Array(..), _) => Err(codegen_error("array precisa de {...}", "init")),
+            _ => {
+                let value = self.rvalue(single_item(init))?;
+                self.store(&Place::Memory(address, ty.clone()), value)
+                    .map(|_| ())
+            }
         }
     }
 }
@@ -866,655 +1102,400 @@ impl Default for Lowerer {
     }
 }
 
-pub fn lower_function(decl: &Decl) -> LowerResult<TacFunction> {
-    lower_function_with_context(decl, &HashMap::new(), &HashMap::new(), &HashMap::new())
+// ── Constantes ──────────────────────────────────────────────────────────────
+
+fn int(value: i64) -> Operand {
+    Operand::Const(ConstValue::Int(value))
 }
 
-fn lower_function_with_context(
-    decl: &Decl,
-    struct_layouts: &HashMap<String, StructLayout>,
-    typedefs: &HashMap<String, Type>,
-    global_types: &HashMap<String, Type>,
-) -> LowerResult<TacFunction> {
-    match decl {
-        Decl::Function(_, name, params, body, _) => {
-            let mut lowerer = Lowerer::with_context(
-                struct_layouts.clone(),
-                typedefs.clone(),
-                global_types.clone(),
-            );
-            for (qty, param_name) in params {
-                lowerer.declare_var_type(param_name, &qty.ty);
-            }
-            for stmt in body {
-                lowerer.lower_stmt(stmt)?;
-            }
+fn zero(ty: Ty) -> Operand {
+    Operand::Const(if ty.is_float() {
+        ConstValue::Double(0.0)
+    } else {
+        ConstValue::Int(0)
+    })
+}
 
-            let var_sizes = lowerer.compute_var_sizes();
-            Ok(TacFunction {
-                name: name.clone(),
-                params: params.iter().map(|(_, name)| name.clone()).collect(),
-                instrs: lowerer.finish(),
-                var_sizes,
-            })
-        }
-        _ => Err(codegen_error(
-            "lower_function espera Decl::Function",
-            Some("lower_function"),
-        )),
+/// `{ x }` inicializando um escalar vale `x`.
+fn single_item(init: &Expr) -> &Expr {
+    match init {
+        Expr::InitList(items, _) if items.len() == 1 => single_item(&items[0]),
+        other => other,
     }
 }
 
+fn promote(ty: Ty) -> Ty {
+    if !ty.is_float() && ty.size() < 4 {
+        Ty::I32
+    } else {
+        ty
+    }
+}
+
+/// Conversões aritméticas usuais: o tipo em que `a op b` é calculado.
+fn common_type(a: Ty, b: Ty) -> Ty {
+    let (a, b) = (promote(a), promote(b));
+    [Ty::F64, Ty::F32, Ty::U64, Ty::I64, Ty::U32]
+        .into_iter()
+        .find(|ty| a == *ty || b == *ty)
+        .unwrap_or(Ty::I32)
+}
+
+pub fn fold_binop(op: &BinOp, lhs: &Operand, rhs: &Operand, ty: Ty) -> Option<ConstValue> {
+    match (lhs, rhs) {
+        (Operand::Const(ConstValue::Int(a)), Operand::Const(ConstValue::Int(b)))
+            if !ty.is_float() =>
+        {
+            eval::int_binop(op, ty, *a, *b).map(ConstValue::Int)
+        }
+        (Operand::Const(ConstValue::Double(a)), Operand::Const(ConstValue::Double(b)))
+            if ty.is_float() =>
+        {
+            eval::float_binop(op, ty, *a, *b).map(|result| match result {
+                eval::FloatResult::Number(value) => ConstValue::Double(value),
+                eval::FloatResult::Truth(value) => ConstValue::Int(value as i64),
+            })
+        }
+        _ => None,
+    }
+}
+
+pub fn fold_unop(op: &UnOp, src: &Operand, ty: Ty) -> Option<ConstValue> {
+    match src {
+        Operand::Const(ConstValue::Int(value)) => {
+            eval::int_unop(op, ty, *value).map(ConstValue::Int)
+        }
+        Operand::Const(ConstValue::Double(value)) if *op == UnOp::Neg => {
+            Some(ConstValue::Double(-value))
+        }
+        _ => None,
+    }
+}
+
+pub fn fold_cast(value: &ConstValue, from: Ty, to: Ty) -> Option<ConstValue> {
+    Some(match value {
+        ConstValue::Int(value) if to.is_float() => {
+            ConstValue::Double(eval::int_to_float(*value, from, to))
+        }
+        ConstValue::Int(value) => ConstValue::Int(to.wrap(*value)),
+        ConstValue::Double(value) if to == Ty::F32 => ConstValue::Double(*value as f32 as f64),
+        ConstValue::Double(value) if to == Ty::F64 => ConstValue::Double(*value),
+        ConstValue::Double(value) => ConstValue::Int(eval::float_to_int(*value, to)?),
+        ConstValue::String(_) => return None,
+    })
+}
+
+/// Valor de uma expressão que precisa ser conhecida na compilação, com um
+/// deslocamento quando ela é um endereço (`&v[2]`).
+fn constant(context: &Rc<Context>, expr: &Expr, to: &CType) -> LowerResult<(Operand, i64)> {
+    let mut lowerer = Lowerer::with_context(Rc::clone(context));
+    lowerer.folding = true;
+    let value = lowerer.rvalue(expr)?;
+    let value = lowerer.convert_value(value, to)?;
+    match (value, lowerer.instrs.as_slice()) {
+        (value @ (Operand::Const(_) | Operand::Global(_)), []) => Ok((value, 0)),
+        (
+            Operand::Temp(result),
+            [TacInstr::BinOp {
+                dst,
+                op: BinOp::Add,
+                lhs,
+                rhs: Operand::Const(ConstValue::Int(offset)),
+                ty: Ty::U64,
+            }],
+        ) if result == *dst && !matches!(lhs, Operand::Var(_)) => Ok((lhs.clone(), *offset)),
+        _ => Err(codegen_error("a expressao precisa ser constante", "const")),
+    }
+}
+
+fn constant_int(context: &Rc<Context>, expr: &Expr) -> LowerResult<i64> {
+    match constant(context, expr, &CType::Scalar(Ty::I64))? {
+        (Operand::Const(ConstValue::Int(value)), 0) => Ok(value),
+        _ => Err(codegen_error("a constante precisa ser inteira", "const")),
+    }
+}
+
+/// Monta os bytes iniciais de um objeto com duração estática.
+fn static_object(
+    context: &Rc<Context>,
+    name: String,
+    ty: &CType,
+    init: Option<&Expr>,
+) -> LowerResult<TacGlobal> {
+    let (size, align) = context.types.size_align(ty)?;
+    let mut global = TacGlobal {
+        name,
+        size,
+        align,
+        data: Vec::new(),
+        refs: Vec::new(),
+    };
+    if let Some(init) = init {
+        global.data = vec![0; size as usize];
+        static_init(context, &mut global, 0, ty, init)?;
+        if global.refs.is_empty() && global.data.iter().all(|byte| *byte == 0) {
+            global.data.clear();
+        }
+    }
+    Ok(global)
+}
+
+fn static_init(
+    context: &Rc<Context>,
+    global: &mut TacGlobal,
+    offset: usize,
+    ty: &CType,
+    init: &Expr,
+) -> LowerResult<()> {
+    match (ty, init) {
+        (CType::Array(element, len), Expr::Literal(Literal::String(text), _))
+            if element.machine().size() == 1 =>
+        {
+            for (index, byte) in c_bytes(text).into_iter().take(*len as usize).enumerate() {
+                global.data[offset + index] = byte;
+            }
+            Ok(())
+        }
+        (CType::Array(element, _), Expr::InitList(items, _)) => {
+            let size = context.types.size(element)? as usize;
+            items.iter().enumerate().try_for_each(|(index, item)| {
+                static_init(context, global, offset + index * size, element, item)
+            })
+        }
+        (CType::Struct(name), Expr::InitList(items, _)) => {
+            let fields = &context.types.layout(name)?.fields;
+            fields.iter().zip(items).try_for_each(|(field, item)| {
+                let offset = offset + field.offset as usize;
+                static_init(context, global, offset, &field.ty, item)
+            })
+        }
+        (CType::Array(..) | CType::Struct(_), _) => {
+            Err(codegen_error("inicializador precisa ser {...}", "init"))
+        }
+        _ => {
+            let machine = ty.machine();
+            let size = machine.size() as usize;
+            let bytes = match constant(context, single_item(init), ty)? {
+                (Operand::Const(ConstValue::Int(value)), add) => {
+                    value.wrapping_add(add).to_le_bytes()
+                }
+                (Operand::Const(ConstValue::Double(value)), _) if machine == Ty::F32 => {
+                    ((value as f32).to_bits() as u64).to_le_bytes()
+                }
+                (Operand::Const(ConstValue::Double(value)), _) => value.to_bits().to_le_bytes(),
+                (Operand::Const(ConstValue::String(text)), add) => {
+                    global.refs.push((offset, StaticRef::String(text, add)));
+                    [0; 8]
+                }
+                (Operand::Global(name), add) => {
+                    global.refs.push((offset, StaticRef::Global(name, add)));
+                    [0; 8]
+                }
+                _ => return Err(codegen_error("a expressao precisa ser constante", "init")),
+            };
+            global.data[offset..offset + size].copy_from_slice(&bytes[..size]);
+            Ok(())
+        }
+    }
+}
+
+fn loop_labels(break_label: LabelId, continue_label: LabelId) -> ControlLabels {
+    ControlLabels {
+        break_label: Some(break_label),
+        continue_label: Some(continue_label),
+    }
+}
+
+// ── Funções e programa ──────────────────────────────────────────────────────
+
+pub fn lower_function(decl: &Decl) -> LowerResult<TacFunction> {
+    lower_function_in(&Rc::new(Context::default()), decl).map(|(function, _)| function)
+}
+
+fn lower_function_in(
+    context: &Rc<Context>,
+    decl: &Decl,
+) -> LowerResult<(TacFunction, Vec<TacGlobal>)> {
+    let Decl::Function(ret, name, params, body, _) = decl else {
+        return Err(codegen_error("esperava uma funcao", "function"));
+    };
+    let mut lowerer = Lowerer::with_context(Rc::clone(context));
+    lowerer.function = name.clone();
+    lowerer.ret = context.types.resolve(ret)?;
+    for stmt in body {
+        addressed_in_stmt(stmt, &mut lowerer.addressed);
+    }
+
+    let mut function = TacFunction {
+        name: name.clone(),
+        ..TacFunction::default()
+    };
+    if matches!(lowerer.ret, CType::Struct(_)) {
+        function.params.push(RETURN_POINTER.to_string());
+        function.param_tys.push(Ty::PTR);
+    }
+    for (qty, param) in params {
+        let ty = context.types.resolve(qty)?;
+        function.param_tys.push(ty.machine());
+        match lowerer.declare_local(param, &ty)? {
+            Place::Register(name, _) => function.params.push(name),
+            // Precisa de endereço: chega em registrador e é gravado no frame.
+            // Uma struct chega pelo endereço, e aqui ganha a cópia da função.
+            place @ Place::Memory(..) => {
+                let incoming = format!("{param}.in");
+                function.params.push(incoming.clone());
+                lowerer.store(&place, (Operand::Var(incoming), ty))?;
+            }
+        }
+    }
+
+    for stmt in body {
+        lowerer.lower_stmt(stmt)?;
+    }
+    if !matches!(lowerer.instrs.last(), Some(TacInstr::Return { .. })) {
+        // `main` sem `return` devolve 0, por definição da linguagem.
+        let is_main = name == "main";
+        lowerer.push(TacInstr::Return {
+            val: is_main.then(|| int(0)),
+            ty: is_main.then_some(Ty::I32),
+        });
+    }
+
+    function.slots = std::mem::take(&mut lowerer.slots);
+    let statics = std::mem::take(&mut lowerer.statics);
+    function.instrs = lowerer.finish();
+    Ok((function, statics))
+}
+
 pub fn lower_program(prog: &Program) -> LowerResult<TacProgram> {
-    let typedefs = build_typedefs(prog);
-    let struct_layouts = build_struct_layouts(prog, &typedefs);
-    let global_types = build_global_types(prog);
-    let globals = lower_globals(prog, &typedefs, &struct_layouts)?;
+    let mut context = Rc::new(Context::default());
+    let mut globals: Vec<TacGlobal> = Vec::new();
+
+    for decl in &prog.decls {
+        match decl {
+            Decl::Typedef(qty, name, _) => {
+                Rc::make_mut(&mut context).types.add_alias(name, qty)?;
+            }
+            Decl::StructDecl(name, fields, _) => {
+                Rc::make_mut(&mut context).types.add_struct(name, fields)?;
+            }
+            Decl::EnumDecl(_, variants, _) => {
+                let mut next = 0;
+                for (name, value) in variants {
+                    if let Some(expr) = value {
+                        next = constant_int(&context, expr)?;
+                    }
+                    Rc::make_mut(&mut context).enums.insert(name.clone(), next);
+                    next += 1;
+                }
+            }
+            Decl::GlobalVar(qty, name, init, _) => {
+                let ty = context.types.resolve(qty)?;
+                Rc::make_mut(&mut context)
+                    .globals
+                    .insert(name.clone(), ty.clone());
+                globals.push(static_object(&context, name.clone(), &ty, init.as_ref())?);
+            }
+            Decl::Function(ret, name, params, ..) | Decl::Prototype(ret, name, params, _) => {
+                let types = &context.types;
+                let signature = Signature {
+                    ret: types.resolve(ret)?,
+                    params: params
+                        .iter()
+                        .map(|(qty, _)| types.resolve(qty))
+                        .collect::<LowerResult<_>>()?,
+                };
+                Rc::make_mut(&mut context)
+                    .functions
+                    .insert(name.clone(), signature);
+            }
+        }
+    }
 
     let mut functions = Vec::new();
     for decl in &prog.decls {
         if matches!(decl, Decl::Function(..)) {
-            functions.push(lower_function_with_context(
-                decl,
-                &struct_layouts,
-                &typedefs,
-                &global_types,
-            )?);
+            let (function, statics) = lower_function_in(&context, decl)?;
+            functions.push(function);
+            globals.extend(statics);
         }
     }
-
     Ok(TacProgram { globals, functions })
 }
 
-fn build_global_types(prog: &Program) -> HashMap<String, Type> {
-    prog.decls
-        .iter()
-        .filter_map(|decl| match decl {
-            Decl::GlobalVar(qty, name, _, _) => Some((name.clone(), qty.ty.clone())),
-            _ => None,
-        })
-        .collect()
-}
+// ── Variáveis cujo endereço é tomado ────────────────────────────────────────
 
-fn lower_globals(
-    prog: &Program,
-    typedefs: &HashMap<String, Type>,
-    struct_layouts: &HashMap<String, StructLayout>,
-) -> LowerResult<Vec<TacGlobal>> {
-    let mut globals = Vec::new();
-    for decl in &prog.decls {
-        let Decl::GlobalVar(qty, name, init, _) = decl else {
-            continue;
-        };
-        let ty = resolve_alias(&qty.ty, typedefs);
-        let size = global_storage_size(&ty, struct_layouts)?;
-        let init = init.as_ref().map(lower_static_initializer).transpose()?;
-        globals.push(TacGlobal {
-            name: name.clone(),
-            size,
-            init,
-        });
-    }
-    Ok(globals)
-}
-
-fn global_storage_size(
-    ty: &Type,
-    struct_layouts: &HashMap<String, StructLayout>,
-) -> LowerResult<i64> {
-    let raw = match ty {
-        Type::Struct(name) => {
-            let layout = struct_layouts.get(name).ok_or_else(|| {
-                codegen_error(
-                    "layout de struct global desconhecido no lowering",
-                    Some("global"),
-                )
-            })?;
-            // A selecao de instrucoes atual acessa campos com movq. Reserva
-            // tambem os bytes alcancados pelo ultimo campo para evitar que
-            // esse acesso invada o simbolo global seguinte.
-            layout
-                .fields
-                .iter()
-                .fold(layout.size, |size, (_, offset, _)| size.max(offset + 8))
+fn addressed_in_stmt(stmt: &Stmt, names: &mut HashSet<String>) {
+    match stmt {
+        Stmt::Block(stmts, _) | Stmt::DeclList(stmts, _) => {
+            stmts.iter().for_each(|s| addressed_in_stmt(s, names));
         }
-        Type::Char
-        | Type::Short
-        | Type::Int
-        | Type::Long
-        | Type::Float
-        | Type::Double
-        | Type::Pointer(_)
-        | Type::Enum(_) => 8,
-        Type::Array(_, _) | Type::Void | Type::Alias(_) | Type::Function(_, _) => {
-            return Err(codegen_error(
-                "tipo de variavel global sem tamanho suportado no lowering",
-                Some("global"),
-            ));
+        Stmt::If(cond, then, other, _) => {
+            addressed_in_expr(cond, names);
+            addressed_in_stmt(then, names);
+            if let Some(other) = other {
+                addressed_in_stmt(other, names);
+            }
         }
-    };
-    Ok(align_up(raw.max(8), 8))
-}
-
-fn lower_static_initializer(expr: &Expr) -> LowerResult<ConstValue> {
-    match expr {
-        Expr::Literal(value, _) => Ok(lower_literal(value)),
-        Expr::Cast(_, inner, _) => lower_static_initializer(inner),
-        _ => eval_const_int(expr).map(ConstValue::Int),
+        Stmt::While(cond, body, _) | Stmt::DoWhile(cond, body, _) => {
+            addressed_in_expr(cond, names);
+            addressed_in_stmt(body, names);
+        }
+        Stmt::For(init, cond, step, body, _) => {
+            if let Some(init) = init {
+                addressed_in_stmt(init, names);
+            }
+            for expr in [cond, step].into_iter().flatten() {
+                addressed_in_expr(expr, names);
+            }
+            addressed_in_stmt(body, names);
+        }
+        Stmt::Switch(value, cases, _) => {
+            addressed_in_expr(value, names);
+            for stmt in cases.iter().flat_map(|case| &case.stmts) {
+                addressed_in_stmt(stmt, names);
+            }
+        }
+        Stmt::ExprStmt(expr, _)
+        | Stmt::Return(Some(expr), _)
+        | Stmt::VarDecl(_, _, Some(expr), _) => addressed_in_expr(expr, names),
+        Stmt::StaticDecl(..)
+        | Stmt::VarDecl(..)
+        | Stmt::Return(None, _)
+        | Stmt::Break(_)
+        | Stmt::Continue(_) => {}
     }
 }
 
-fn eval_const_int(expr: &Expr) -> LowerResult<i64> {
+fn addressed_in_expr(expr: &Expr, names: &mut HashSet<String>) {
     match expr {
-        Expr::Literal(Literal::Int(value), _) => Ok(*value),
-        Expr::Literal(Literal::Char(value), _) => Ok(*value as i64),
-        Expr::Cast(_, inner, _) => eval_const_int(inner),
         Expr::Unary(op, inner, _) => {
-            let value = eval_const_int(inner)?;
-            match op {
-                UnOp::Neg => Ok(value.wrapping_neg()),
-                UnOp::Not => Ok((value == 0) as i64),
-                UnOp::BitNot => Ok(!value),
-                UnOp::Deref | UnOp::AddrOf => Err(codegen_error(
-                    "inicializador global nao e uma constante inteira",
-                    Some("global-init"),
-                )),
+            if let (UnOp::AddrOf, Expr::Ident(name, _)) = (op, inner.as_ref()) {
+                names.insert(name.clone());
+            }
+            addressed_in_expr(inner, names);
+        }
+        Expr::Prefix(_, inner, _)
+        | Expr::Postfix(_, inner, _)
+        | Expr::Cast(_, inner, _)
+        | Expr::Sizeof(inner, _)
+        | Expr::Member(inner, ..) => addressed_in_expr(inner, names),
+        Expr::Binary(a, _, b, _)
+        | Expr::CompoundAssign(_, a, b, _)
+        | Expr::Index(a, b, _)
+        | Expr::Assign(a, b, _)
+        | Expr::Comma(a, b, _) => {
+            addressed_in_expr(a, names);
+            addressed_in_expr(b, names);
+        }
+        Expr::Ternary(a, b, c, _) => {
+            for expr in [a, b, c] {
+                addressed_in_expr(expr, names);
             }
         }
-        Expr::Binary(lhs, op, rhs, _) => {
-            let lhs = eval_const_int(lhs)?;
-            let rhs = eval_const_int(rhs)?;
-            match op {
-                BinOp::Add => Ok(lhs.wrapping_add(rhs)),
-                BinOp::Sub => Ok(lhs.wrapping_sub(rhs)),
-                BinOp::Mul => Ok(lhs.wrapping_mul(rhs)),
-                BinOp::Div if rhs != 0 => Ok(lhs.wrapping_div(rhs)),
-                BinOp::Mod if rhs != 0 => Ok(lhs.wrapping_rem(rhs)),
-                BinOp::Eq => Ok((lhs == rhs) as i64),
-                BinOp::Neq => Ok((lhs != rhs) as i64),
-                BinOp::Less => Ok((lhs < rhs) as i64),
-                BinOp::Greater => Ok((lhs > rhs) as i64),
-                BinOp::Leq => Ok((lhs <= rhs) as i64),
-                BinOp::Geq => Ok((lhs >= rhs) as i64),
-                BinOp::And => Ok((lhs != 0 && rhs != 0) as i64),
-                BinOp::Or => Ok((lhs != 0 || rhs != 0) as i64),
-                BinOp::BitAnd => Ok(lhs & rhs),
-                BinOp::BitOr => Ok(lhs | rhs),
-                BinOp::BitXor => Ok(lhs ^ rhs),
-                BinOp::Shl => Ok(lhs.wrapping_shl(rhs as u32)),
-                BinOp::Shr => Ok(lhs.wrapping_shr(rhs as u32)),
-                BinOp::Div | BinOp::Mod => Err(codegen_error(
-                    "divisao por zero em inicializador global",
-                    Some("global-init"),
-                )),
-            }
+        Expr::Call(_, items, _) | Expr::InitList(items, _) => {
+            items.iter().for_each(|item| addressed_in_expr(item, names));
         }
-        Expr::Ternary(cond, then_expr, else_expr, _) => {
-            if eval_const_int(cond)? != 0 {
-                eval_const_int(then_expr)
-            } else {
-                eval_const_int(else_expr)
-            }
-        }
-        _ => Err(codegen_error(
-            "inicializador global deve ser uma expressao constante",
-            Some("global-init"),
-        )),
-    }
-}
-
-/// Segue a cadeia de `Type::Alias` ate um tipo concreto, usando a tabela de
-/// `typedef` do programa. Limita a profundidade para nao travar em alias
-/// ciclico malformado; nesse caso, devolve o alias original sem resolver.
-fn resolve_alias(ty: &Type, typedefs: &HashMap<String, Type>) -> Type {
-    let mut current = ty.clone();
-    for _ in 0..8 {
-        match current {
-            Type::Alias(name) => match typedefs.get(&name) {
-                Some(next) => current = next.clone(),
-                None => return Type::Alias(name),
-            },
-            Type::Pointer(inner) => {
-                return Type::Pointer(Box::new(resolve_alias(&inner, typedefs)))
-            }
-            Type::Array(inner, size) => {
-                return Type::Array(Box::new(resolve_alias(&inner, typedefs)), size)
-            }
-            Type::Function(ret, params) => {
-                let ret = QualifierType {
-                    ty: resolve_alias(&ret.ty, typedefs),
-                    is_const: ret.is_const,
-                    is_unsigned: ret.is_unsigned,
-                };
-                let params = params
-                    .iter()
-                    .map(|param| QualifierType {
-                        ty: resolve_alias(&param.ty, typedefs),
-                        is_const: param.is_const,
-                        is_unsigned: param.is_unsigned,
-                    })
-                    .collect();
-                return Type::Function(Box::new(ret), params);
-            }
-            other => return other,
-        }
-    }
-    current
-}
-
-/// Coleta `nome -> tipo subjacente` de todo `Decl::Typedef` do programa.
-fn build_typedefs(prog: &Program) -> HashMap<String, Type> {
-    let mut map = HashMap::new();
-    for decl in &prog.decls {
-        if let Decl::Typedef(qty, name, _) = decl {
-            map.insert(name.clone(), qty.ty.clone());
-        }
-    }
-    map
-}
-
-/// Calcula o layout de cada `Decl::StructDecl` do programa. Structs cujo
-/// layout nao pode ser calculado (campo agregado aninhado — struct/array
-/// dentro de struct, ainda nao suportado) sao simplesmente omitidas: usos de
-/// `Expr::Member` sobre elas falham depois, no lowering, com um erro
-/// explicito em vez de um layout incorreto.
-fn build_struct_layouts(
-    prog: &Program,
-    typedefs: &HashMap<String, Type>,
-) -> HashMap<String, StructLayout> {
-    let mut layouts = HashMap::new();
-    for decl in &prog.decls {
-        if let Decl::StructDecl(name, fields, _) = decl {
-            if let Ok(layout) = compute_struct_layout(fields, typedefs) {
-                layouts.insert(name.clone(), layout);
-            }
-        }
-    }
-    layouts
-}
-
-fn compute_struct_layout(
-    fields: &[(QualifierType, String)],
-    typedefs: &HashMap<String, Type>,
-) -> LowerResult<StructLayout> {
-    let mut offset = 0i64;
-    let mut max_align = 1i64;
-    let mut laid_out = Vec::with_capacity(fields.len());
-
-    for (qty, field_name) in fields {
-        let resolved = resolve_alias(&qty.ty, typedefs);
-        let size = type_size(&resolved).map_err(|_| {
-            codegen_error(
-                "campo de struct com tipo agregado (struct/array) aninhado nao suportado neste backend",
-                Some("struct"),
-            )
-        })?;
-
-        offset = align_up(offset, size);
-        laid_out.push((field_name.clone(), offset, resolved));
-        offset += size;
-        max_align = max_align.max(size);
-    }
-
-    let total = align_up(offset, max_align.max(1)).max(1);
-    Ok(StructLayout {
-        fields: laid_out,
-        size: total,
-    })
-}
-
-fn align_up(value: i64, alignment: i64) -> i64 {
-    if alignment <= 0 {
-        return value;
-    }
-    (value + alignment - 1) / alignment * alignment
-}
-
-/// Gera o TAC e aplica todas as otimizações básicas (constant folding,
-/// constant propagation e dead code elimination) até ponto fixo.
-///
-/// Este é o ponto de entrada recomendado para a pipeline de compilação.
-pub fn lower_and_optimize(prog: &Program) -> LowerResult<TacProgram> {
-    use crate::codegen::inter::optimizations::optimize_function;
-
-    let mut tac = lower_program(prog)?;
-    for func in &mut tac.functions {
-        optimize_function(&mut func.instrs);
-    }
-    Ok(tac)
-}
-
-fn lower_literal(value: &Literal) -> ConstValue {
-    match value {
-        Literal::Int(value) => ConstValue::Int(*value),
-        Literal::Double(value) => ConstValue::Double(*value),
-        Literal::Char(value) => ConstValue::Char(*value),
-        Literal::String(value) => ConstValue::String(value.clone()),
-    }
-}
-
-fn prefix_bin_op(op: &PrefixOp) -> BinOp {
-    match op {
-        PrefixOp::Inc => BinOp::Add,
-        PrefixOp::Dec => BinOp::Sub,
-    }
-}
-
-fn postfix_bin_op(op: &PostfixOp) -> BinOp {
-    match op {
-        PostfixOp::Inc => BinOp::Add,
-        PostfixOp::Dec => BinOp::Sub,
-    }
-}
-
-fn type_size(ty: &Type) -> LowerResult<i64> {
-    match ty {
-        Type::Char => Ok(1),
-        Type::Short => Ok(2),
-        Type::Int | Type::Float | Type::Enum(_) => Ok(4),
-        Type::Long | Type::Double | Type::Pointer(_) => Ok(8),
-        Type::Array(inner, Some(len)) => {
-            let elem_size = type_size(inner)?;
-            Ok(elem_size * (*len as i64))
-        }
-        Type::Array(_, None) => Err(codegen_error(
-            "lowering de sizeof(array) requer tamanho de array conhecido",
-            Some("sizeof"),
-        )),
-        Type::Void | Type::Struct(_) | Type::Alias(_) | Type::Function(_, _) => Err(codegen_error(
-            "lowering de sizeof(type) requer layout/tamanho completo",
-            Some("sizeof"),
-        )),
-    }
-}
-
-fn codegen_error(message: &str, instruction: Option<&str>) -> CodegenError {
-    CodegenError {
-        message: message.to_string(),
-        instruction: instruction.map(str::to_string),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::common::{
-        ast::ast::{QualifierType, Type},
-        errors::error_data::Span,
-    };
-
-    fn span() -> Span {
-        Span {
-            line: 1,
-            end_line: 1,
-            column_start: 1,
-            column_end: 1,
-        }
-    }
-
-    fn int_ty() -> QualifierType {
-        QualifierType {
-            ty: Type::Int,
-            is_const: false,
-            is_unsigned: false,
-        }
-    }
-
-    fn array_ty(inner: Type, size: Option<usize>) -> QualifierType {
-        QualifierType {
-            ty: Type::Array(Box::new(inner), size),
-            is_const: false,
-            is_unsigned: false,
-        }
-    }
-
-    fn int(value: i64) -> Expr {
-        Expr::Literal(Literal::Int(value), span())
-    }
-
-    fn ident(name: &str) -> Expr {
-        Expr::Ident(name.to_string(), span())
-    }
-
-    #[test]
-    fn lower_binary_expr_produces_temp() {
-        let expr = Expr::Binary(Box::new(int(2)), BinOp::Add, Box::new(int(3)), span());
-        let mut lowerer = Lowerer::new();
-
-        let result = lowerer.lower_expr(&expr).unwrap();
-
-        assert_eq!(result, Operand::Temp(TempId(0)));
-        assert_eq!(
-            lowerer.finish(),
-            vec![TacInstr::BinOp {
-                dst: TempId(0),
-                op: BinOp::Add,
-                lhs: Operand::Const(ConstValue::Int(2)),
-                rhs: Operand::Const(ConstValue::Int(3)),
-                ty: Type::Int,
-            }]
-        );
-    }
-
-    #[test]
-    fn lower_if_else_produces_labels() {
-        let stmt = Stmt::If(
-            int(1),
-            Box::new(Stmt::VarDecl(
-                int_ty(),
-                "x".to_string(),
-                Some(int(2)),
-                span(),
-            )),
-            Some(Box::new(Stmt::VarDecl(
-                int_ty(),
-                "y".to_string(),
-                Some(int(3)),
-                span(),
-            ))),
-            span(),
-        );
-        let mut lowerer = Lowerer::new();
-
-        lowerer.lower_stmt(&stmt).unwrap();
-        let instrs = lowerer.finish();
-
-        assert!(matches!(
-            instrs[0],
-            TacInstr::CondJump {
-                then_label: LabelId(0),
-                else_label: LabelId(1),
-                ..
-            }
-        ));
-        assert_eq!(instrs[1], TacInstr::Label(LabelId(0)));
-        assert_eq!(
-            instrs[2],
-            TacInstr::Copy {
-                dst: Operand::Var("x".to_string()),
-                src: Operand::Const(ConstValue::Int(2)),
-                ty: Type::Int,
-            }
-        );
-        assert_eq!(instrs[3], TacInstr::Jump { label: LabelId(2) });
-        assert_eq!(instrs[4], TacInstr::Label(LabelId(1)));
-        assert_eq!(
-            instrs[5],
-            TacInstr::Copy {
-                dst: Operand::Var("y".to_string()),
-                src: Operand::Const(ConstValue::Int(3)),
-                ty: Type::Int,
-            }
-        );
-        assert_eq!(instrs[6], TacInstr::Label(LabelId(2)));
-    }
-
-    #[test]
-    fn lower_while_produces_backedge() {
-        let stmt = Stmt::While(
-            ident("keep_going"),
-            Box::new(Stmt::VarDecl(
-                int_ty(),
-                "x".to_string(),
-                Some(int(1)),
-                span(),
-            )),
-            span(),
-        );
-        let mut lowerer = Lowerer::new();
-
-        lowerer.lower_stmt(&stmt).unwrap();
-        let instrs = lowerer.finish();
-
-        assert_eq!(instrs[0], TacInstr::Label(LabelId(0)));
-        assert!(matches!(
-            instrs[1],
-            TacInstr::CondJump {
-                then_label: LabelId(1),
-                else_label: LabelId(2),
-                ..
-            }
-        ));
-        assert_eq!(instrs[2], TacInstr::Label(LabelId(1)));
-        assert_eq!(instrs[4], TacInstr::Jump { label: LabelId(0) });
-        assert_eq!(instrs[5], TacInstr::Label(LabelId(2)));
-    }
-
-    #[test]
-    fn lower_function_call_passes_args() {
-        let arg0 = Expr::Binary(Box::new(int(1)), BinOp::Add, Box::new(int(2)), span());
-        let expr = Expr::Call(Box::new(ident("sum")), vec![arg0, int(3)], span());
-        let mut lowerer = Lowerer::new();
-
-        let result = lowerer.lower_expr(&expr).unwrap();
-        let instrs = lowerer.finish();
-
-        assert_eq!(result, Operand::Temp(TempId(1)));
-        assert_eq!(
-            instrs[1],
-            TacInstr::Call {
-                dst: Some(TempId(1)),
-                fn_name: "sum".to_string(),
-                args: vec![Operand::Temp(TempId(0)), Operand::Const(ConstValue::Int(3))],
-            }
-        );
-    }
-
-    #[test]
-    fn lower_nested_expr_correct_temp_order() {
-        let rhs = Expr::Binary(Box::new(int(3)), BinOp::Mul, Box::new(int(4)), span());
-        let expr = Expr::Binary(Box::new(int(2)), BinOp::Add, Box::new(rhs), span());
-        let mut lowerer = Lowerer::new();
-
-        let result = lowerer.lower_expr(&expr).unwrap();
-
-        assert_eq!(result, Operand::Temp(TempId(1)));
-        assert_eq!(
-            lowerer.finish(),
-            vec![
-                TacInstr::BinOp {
-                    dst: TempId(0),
-                    op: BinOp::Mul,
-                    lhs: Operand::Const(ConstValue::Int(3)),
-                    rhs: Operand::Const(ConstValue::Int(4)),
-                    ty: Type::Int,
-                },
-                TacInstr::BinOp {
-                    dst: TempId(1),
-                    op: BinOp::Add,
-                    lhs: Operand::Const(ConstValue::Int(2)),
-                    rhs: Operand::Temp(TempId(0)),
-                    ty: Type::Int,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn lower_function_keeps_name_params_and_body() {
-        let decl = Decl::Function(
-            int_ty(),
-            "main".to_string(),
-            vec![(int_ty(), "argc".to_string())],
-            vec![Stmt::Return(Some(ident("argc")), span())],
-            span(),
-        );
-
-        let func = lower_function(&decl).unwrap();
-
-        assert_eq!(func.name, "main");
-        assert_eq!(func.params, vec!["argc"]);
-        assert_eq!(
-            func.instrs,
-            vec![TacInstr::Return {
-                val: Some(Operand::Var("argc".to_string())),
-                ty: Some(Type::Int),
-            }]
-        );
-    }
-
-    #[test]
-    fn lower_fixed_array_local_populates_var_sizes() {
-        let decl = Decl::Function(
-            int_ty(),
-            "main".to_string(),
-            vec![],
-            vec![
-                Stmt::VarDecl(
-                    array_ty(Type::Int, Some(3)),
-                    "arr".to_string(),
-                    None,
-                    span(),
-                ),
-                Stmt::Return(Some(int(0)), span()),
-            ],
-            span(),
-        );
-
-        let func = lower_function(&decl).unwrap();
-
-        assert_eq!(func.var_sizes.get("arr"), Some(&12));
-    }
-
-    #[test]
-    fn lower_fixed_array_index_uses_address_of_base() {
-        let mut lowerer = Lowerer::new();
-        lowerer.declare_var_type("arr", &Type::Array(Box::new(Type::Int), Some(3)));
-        let expr = Expr::Assign(
-            Box::new(Expr::Index(
-                Box::new(ident("arr")),
-                Box::new(int(1)),
-                span(),
-            )),
-            Box::new(int(7)),
-            span(),
-        );
-
-        lowerer.lower_expr(&expr).unwrap();
-        let instrs = lowerer.finish();
-
-        assert!(instrs.iter().any(|instr| matches!(
-            instr,
-            TacInstr::UnOp {
-                op: UnOp::AddrOf,
-                src: Operand::Var(name),
-                ..
-            } if name == "arr"
-        )));
-        assert!(instrs.iter().any(|instr| matches!(
-            instr,
-            TacInstr::BinOp {
-                op: BinOp::Mul,
-                rhs: Operand::Const(ConstValue::Int(4)),
-                ..
-            }
-        )));
-        assert!(instrs.iter().any(|instr| matches!(
-            instr,
-            TacInstr::Copy {
-                dst: Operand::Deref(_),
-                ..
-            }
-        )));
+        Expr::Literal(..) | Expr::Ident(..) | Expr::SizeofType(..) => {}
     }
 }

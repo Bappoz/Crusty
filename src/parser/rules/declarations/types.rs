@@ -16,13 +16,11 @@ pub fn parse_array_suffix(
 
         let size = if parser.check(&TokenKind::RightBracket) {
             None
-        } else if let TokenKind::IntLiteral(value) = parser.peek_kind() {
-            let value = *value;
-            parser.parse_expr(0)?;
-            usize::try_from(value).ok()
         } else {
-            parser.parse_expr(0)?;
-            None
+            let size = parser.parse_expr(0)?;
+            parser
+                .const_int(&size)
+                .and_then(|v| usize::try_from(v).ok())
         };
 
         parser.expect(&TokenKind::RightBracket, "']' ao fim do tamanho do array")?;
@@ -44,6 +42,13 @@ pub fn starts_type(parser: &Parser) -> bool {
 pub fn starts_type_kind(parser: &Parser, kind: &TokenKind) -> bool {
     match kind {
         TokenKind::Const
+        | TokenKind::Volatile
+        | TokenKind::Register
+        | TokenKind::Auto
+        | TokenKind::Inline
+        | TokenKind::Static
+        | TokenKind::Signed
+        | TokenKind::Bool
         | TokenKind::Unsigned
         | TokenKind::Int
         | TokenKind::Long
@@ -59,83 +64,110 @@ pub fn starts_type_kind(parser: &Parser, kind: &TokenKind) -> bool {
     }
 }
 
-/// Parseia um tipo C completo: `const? Unsigned? base *...`
-/// Aceita qualificadores em qualquer ordem
+/// Parseia um tipo C completo: especificadores em qualquer ordem e `*...`.
 pub fn parse_type(parser: &mut Parser) -> Result<QualifierType, CompilerError> {
-    let mut is_const = false;
-    let mut is_unsigned = false;
+    let mut qty = parse_specifiers(parser)?;
+    qty.ty = parse_pointers(parser, qty.ty);
+    Ok(qty)
+}
 
-    loop {
-        if parser.match_kind(&TokenKind::Const) {
-            is_const = true;
-        } else if parser.match_kind(&TokenKind::Unsigned) {
-            is_unsigned = true;
-        } else {
-            break;
-        }
-    }
-
-    let base = match parser.peek_kind() {
-        TokenKind::Int => {
-            parser.advance();
-            Type::Int
-        }
-        TokenKind::Long => {
-            parser.advance();
-            Type::Long
-        }
-        TokenKind::Short => {
-            parser.advance();
-            Type::Short
-        }
-        TokenKind::Char => {
-            parser.advance();
-            Type::Char
-        }
-        TokenKind::Float => {
-            parser.advance();
-            Type::Float
-        }
-        TokenKind::Double => {
-            parser.advance();
-            Type::Double
-        }
-        TokenKind::Void => {
-            parser.advance();
-            Type::Void
-        }
-        TokenKind::Struct => {
-            parser.advance();
-            let t = parser.advance().clone();
-            let TokenKind::Identifier(name) = t.kind else {
-                return Err(parser.syntax_error(&t, "nome de struct", &format!("{:?}", t.kind)));
-            };
-            Type::Struct(name)
-        }
-        TokenKind::Enum => {
-            parser.advance();
-            let t = parser.advance().clone();
-            let TokenKind::Identifier(name) = t.kind else {
-                return Err(parser.syntax_error(&t, "nome de enum", &format!("{:?}", t.kind)));
-            };
-            Type::Enum(name)
-        }
-        TokenKind::Identifier(name) if parser.is_type_name(name) => {
-            let name = name.clone();
-            parser.advance();
-            Type::Alias(name)
-        }
-        _ => {
-            let found = parser.peek().clone();
-            return Err(parser.syntax_error(&found, "tipo", &format!("{:?}", found.kind)));
-        }
-    };
-
-    // Ponteiros
-    let mut ty = base;
+/// Consome os `*` de um declarador. `const` após `*` é aceito e ignorado.
+pub fn parse_pointers(parser: &mut Parser, mut ty: Type) -> Type {
     while parser.match_kind(&TokenKind::Star) {
         ty = Type::Pointer(Box::new(ty));
+        while parser.match_kind(&TokenKind::Const) || parser.match_kind(&TokenKind::Volatile) {}
     }
+    ty
+}
+
+/// Parseia só os especificadores (`unsigned long int`, `struct P`, `const T`),
+/// que valem para todos os declaradores de uma mesma declaração.
+pub fn parse_specifiers(parser: &mut Parser) -> Result<QualifierType, CompilerError> {
+    let mut is_const = false;
+    let mut is_unsigned = false;
+    let mut is_signed = false;
+    let mut is_short = false;
+    let mut longs = 0;
+    let mut base: Option<Type> = None;
+
+    loop {
+        let has_specifier = base.is_some() || is_unsigned || is_signed || is_short || longs > 0;
+        let named = match parser.peek_kind() {
+            TokenKind::Const => {
+                is_const = true;
+                None
+            }
+            TokenKind::Volatile | TokenKind::Register | TokenKind::Auto | TokenKind::Inline => None,
+            TokenKind::Unsigned => {
+                is_unsigned = true;
+                None
+            }
+            TokenKind::Signed => {
+                is_signed = true;
+                None
+            }
+            TokenKind::Short => {
+                is_short = true;
+                None
+            }
+            TokenKind::Long => {
+                longs += 1;
+                None
+            }
+            TokenKind::Int => Some(Type::Int),
+            TokenKind::Char => Some(Type::Char),
+            TokenKind::Float => Some(Type::Float),
+            TokenKind::Double => Some(Type::Double),
+            TokenKind::Void => Some(Type::Void),
+            TokenKind::Bool => Some(Type::Bool),
+            TokenKind::Struct | TokenKind::Enum if !has_specifier => {
+                let is_struct = parser.check(&TokenKind::Struct);
+                parser.advance();
+                let token = parser.peek().clone();
+                let TokenKind::Identifier(name) = token.kind else {
+                    let what = if is_struct {
+                        "nome de struct"
+                    } else {
+                        "nome de enum"
+                    };
+                    return Err(parser.syntax_error(&token, what, &format!("{:?}", token.kind)));
+                };
+                Some(if is_struct {
+                    Type::Struct(name)
+                } else {
+                    Type::Enum(name)
+                })
+            }
+            TokenKind::Identifier(name) if !has_specifier && parser.is_type_name(name) => {
+                Some(Type::Alias(name.clone()))
+            }
+            _ => break,
+        };
+        if named.is_some() && base.is_some() {
+            break;
+        }
+        base = base.or(named);
+        parser.advance();
+    }
+
+    let found = parser.peek().clone();
+    let ty = match (base, is_short, longs) {
+        (None | Some(Type::Int), true, 0) => Type::Short,
+        (None | Some(Type::Int), false, 1..=2) => Type::Long,
+        (None, false, 0) if is_unsigned || is_signed => Type::Int,
+        (Some(ty @ (Type::Int | Type::Char)), false, 0) => ty,
+        (Some(ty), false, 0) if !is_unsigned && !is_signed => ty,
+        (None, false, 0) => {
+            return Err(parser.syntax_error(&found, "tipo", &format!("{:?}", found.kind)))
+        }
+        _ => {
+            return Err(parser.syntax_error(
+                &found,
+                "combinação de tipo suportada",
+                "especificadores incompatíveis (como `long double`)",
+            ))
+        }
+    };
 
     Ok(QualifierType {
         ty,

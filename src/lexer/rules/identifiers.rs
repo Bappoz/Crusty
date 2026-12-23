@@ -48,6 +48,7 @@ fn lookup_keyword(ident: &str) -> Option<TokenKind> {
         "char" => Some(TokenKind::Char),
         "float" => Some(TokenKind::Float),
         "double" => Some(TokenKind::Double),
+        "_Bool" => Some(TokenKind::Bool),
         "void" => Some(TokenKind::Void),
         "struct" => Some(TokenKind::Struct),
         "enum" => Some(TokenKind::Enum),

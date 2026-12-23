@@ -1,12 +1,13 @@
 use crate::common::ast::ast::Program;
-use crate::common::ast::expr::Expr;
+use crate::common::ast::expr::{BinOp, Expr, Literal, UnOp};
 use crate::common::ast::stmt::Stmt;
 use crate::common::errors::error_data::Span;
 use crate::common::errors::types::{CompilerError, SyntaxError};
+use crate::common::utils::char_utils::char_value;
 use crate::lexer::tokens::token::Token;
 use crate::lexer::tokens::token_kind::TokenKind;
 use crate::parser::rules::expressions::{infix, postfix, prefix};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 type Diagnostic = CompilerError;
 
@@ -15,6 +16,8 @@ pub struct Parser {
     pos: usize,
     pub(crate) diagnostics: Vec<CompilerError>,
     type_names: HashSet<String>,
+    /// Constantes de `enum` já declaradas, para uso em tamanhos de array.
+    enum_constants: HashMap<String, i64>,
 }
 
 impl Parser {
@@ -24,6 +27,7 @@ impl Parser {
             pos: 0,
             diagnostics: Vec::new(),
             type_names: HashSet::new(),
+            enum_constants: HashMap::new(),
         }
     }
 
@@ -33,6 +37,73 @@ impl Parser {
 
     pub(crate) fn is_type_name(&self, name: &str) -> bool {
         self.type_names.contains(name)
+    }
+
+    pub(crate) fn register_enum_constant(&mut self, name: String, value: i64) {
+        self.enum_constants.insert(name, value);
+    }
+
+    /// Avalia uma expressão inteira constante; `None` se depender da execução.
+    pub(crate) fn const_int(&self, expr: &Expr) -> Option<i64> {
+        let value = match expr {
+            Expr::Literal(Literal::Int(value), _) => *value,
+            Expr::Literal(Literal::Char(c), _) => char_value(*c),
+            Expr::Ident(name, _) => *self.enum_constants.get(name)?,
+            Expr::Cast(_, inner, _) => self.const_int(inner)?,
+            Expr::Unary(op, inner, _) => {
+                let value = self.const_int(inner)?;
+                match op {
+                    UnOp::Neg => value.wrapping_neg(),
+                    UnOp::Not => (value == 0) as i64,
+                    UnOp::BitNot => !value,
+                    UnOp::Deref | UnOp::AddrOf => return None,
+                }
+            }
+            Expr::Binary(lhs, op, rhs, _) => {
+                let (a, b) = (self.const_int(lhs)?, self.const_int(rhs)?);
+                match op {
+                    BinOp::Add => a.checked_add(b)?,
+                    BinOp::Sub => a.checked_sub(b)?,
+                    BinOp::Mul => a.checked_mul(b)?,
+                    BinOp::Div => a.checked_div(b)?,
+                    BinOp::Mod => a.checked_rem(b)?,
+                    BinOp::Shl => a.checked_shl(b.try_into().ok()?)?,
+                    BinOp::Shr => a.checked_shr(b.try_into().ok()?)?,
+                    BinOp::BitAnd => a & b,
+                    BinOp::BitOr => a | b,
+                    BinOp::BitXor => a ^ b,
+                    BinOp::Eq => (a == b) as i64,
+                    BinOp::Neq => (a != b) as i64,
+                    BinOp::Less => (a < b) as i64,
+                    BinOp::Greater => (a > b) as i64,
+                    BinOp::Leq => (a <= b) as i64,
+                    BinOp::Geq => (a >= b) as i64,
+                    BinOp::And => (a != 0 && b != 0) as i64,
+                    BinOp::Or => (a != 0 || b != 0) as i64,
+                }
+            }
+            Expr::Ternary(cond, then, other, _) => {
+                if self.const_int(cond)? != 0 {
+                    self.const_int(then)?
+                } else {
+                    self.const_int(other)?
+                }
+            }
+            _ => return None,
+        };
+        Some(value)
+    }
+
+    /// Expressão completa, incluindo o operador vírgula. Listas de argumentos e
+    /// de inicialização usam [`Parser::parse_expr`], onde a vírgula separa itens.
+    pub fn parse_full_expr(&mut self) -> Result<Expr, Diagnostic> {
+        let mut expr = self.parse_expr(0)?;
+        while self.match_kind(&TokenKind::Comma) {
+            let next = self.parse_expr(0)?;
+            let span = self.join_span(expr.span(), next.span());
+            expr = Expr::Comma(Box::new(expr), Box::new(next), span);
+        }
+        Ok(expr)
     }
 
     pub(crate) fn peek_next(&self) -> &Token {

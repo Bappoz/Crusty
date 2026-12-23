@@ -12,4 +12,4 @@ pub mod frame;
 pub mod peephole;
 pub mod x86_64;
 
-pub use x86_64::emit_program;
+pub use x86_64::{emit_program, emit_program_with_registers};

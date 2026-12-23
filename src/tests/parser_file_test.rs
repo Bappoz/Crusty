@@ -59,8 +59,9 @@ mod tests {
     fn hello_world_has_printf_call_and_return() {
         let program = parse_file("hello_world.c");
 
-        assert_eq!(program.decls.len(), 1, "esperado programa com 1 função");
-        let Decl::Function(_, name, _, body, _) = &program.decls[0] else {
+        // `stdio.h` declara `size_t` antes da função.
+        assert_eq!(program.decls.len(), 2, "esperado size_t e 1 função");
+        let Decl::Function(_, name, _, body, _) = &program.decls[1] else {
             panic!("esperava Decl::Function");
         };
         assert_eq!(name, "main");

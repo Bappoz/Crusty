@@ -1,9 +1,10 @@
+use crate::common::ast::ast::{QualifierType, Type};
 use crate::common::ast::expr::{Expr, Literal, PrefixOp, UnOp};
 use crate::common::errors::error_data::Span;
 use crate::common::errors::types::CompilerError;
 use crate::lexer::tokens::token_kind::TokenKind;
 use crate::parser::parser::Parser;
-use crate::parser::rules::declarations::{parse_type, starts_type_kind};
+use crate::parser::rules::declarations::{parse_array_suffix, parse_type, starts_type_kind};
 
 /// Parseia uma expressão prefix: operadores unários, literais, identificadores, agrupamentos e casts.
 /// É o ponto de entrada principal do lado esquerdo no algoritmo Pratt.
@@ -19,7 +20,8 @@ pub fn parse_prefix_expr(parser: &mut Parser) -> Result<Expr, CompilerError> {
         {
             parser.expect(&TokenKind::LeftParen, "'(' após sizeof")?; // verifica se é um ( se for consome e passa pro próximo token
 
-            let ty = parse_type(parser)?; // vai guardar tudo que faz parte do entendimento do tipo (*int), (unsiged int),...
+            let ty = parse_type(parser)?;
+            let ty = parse_array_suffix(parser, ty)?; // vai guardar tudo que faz parte do entendimento do tipo (*int), (unsiged int),...
 
             let rpar = parser
                 .expect(&TokenKind::RightParen, "')' após tipo do siezeof")?
@@ -51,6 +53,7 @@ pub fn parse_prefix_expr(parser: &mut Parser) -> Result<Expr, CompilerError> {
     match kind {
         TokenKind::Bang
         | TokenKind::Tilde
+        | TokenKind::Plus
         | TokenKind::Minus
         | TokenKind::PlusPlus
         | TokenKind::MinusMinus
@@ -67,7 +70,7 @@ pub fn parse_prefix_expr(parser: &mut Parser) -> Result<Expr, CompilerError> {
         }
         TokenKind::LeftParen => {
             parser.advance();
-            let expr = parser.parse_expr(0)?;
+            let expr = parser.parse_full_expr()?;
             parser.expect(&TokenKind::RightParen, "')' para fechar agrupamento")?;
             Ok(expr)
         }
@@ -79,9 +82,31 @@ pub fn parse_prefix_expr(parser: &mut Parser) -> Result<Expr, CompilerError> {
             parser.advance();
             Ok(Expr::Literal(Literal::Double(v), parser.span_of(&token)))
         }
-        TokenKind::StringLiteral(v) => {
+        TokenKind::TypedIntLiteral {
+            value,
+            unsigned,
+            long,
+        } => {
             parser.advance();
-            Ok(Expr::Literal(Literal::String(v), parser.span_of(&token)))
+            let span = parser.span_of(&token);
+            let ty = if long { Type::Long } else { Type::Int };
+            Ok(typed_literal(ty, unsigned, Literal::Int(value), span))
+        }
+        TokenKind::SingleLiteral(v) => {
+            parser.advance();
+            let span = parser.span_of(&token);
+            Ok(typed_literal(Type::Float, false, Literal::Double(v), span))
+        }
+        TokenKind::StringLiteral(mut v) => {
+            parser.advance();
+            let mut span = parser.span_of(&token);
+            // Literais vizinhos se juntam: "abc" "def" == "abcdef".
+            while let TokenKind::StringLiteral(next) = parser.peek_kind().clone() {
+                let next_token = parser.advance().clone();
+                v.push_str(&next);
+                span = parser.join_span(span, parser.span_of(&next_token));
+            }
+            Ok(Expr::Literal(Literal::String(v), span))
         }
         TokenKind::CharLiteral(v) => {
             parser.advance();
@@ -126,6 +151,8 @@ pub fn build_prefix_expr(
 ) -> Result<Expr, CompilerError> {
     let expr = match op {
         TokenKind::Bang => Expr::Unary(UnOp::Not, Box::new(rhs), span),
+        // `+x` só aplica a promoção inteira, que toda operação já faz.
+        TokenKind::Plus => rhs,
         TokenKind::Minus => Expr::Unary(UnOp::Neg, Box::new(rhs), span),
         TokenKind::Star => Expr::Unary(UnOp::Deref, Box::new(rhs), span),
         TokenKind::Ampersand => Expr::Unary(UnOp::AddrOf, Box::new(rhs), span),
@@ -143,4 +170,14 @@ pub fn build_prefix_expr(
     };
 
     Ok(expr)
+}
+
+/// Literal cujo tipo não é o padrão, representado como um cast do valor.
+fn typed_literal(ty: Type, is_unsigned: bool, value: Literal, span: Span) -> Expr {
+    let qty = QualifierType {
+        ty,
+        is_const: false,
+        is_unsigned,
+    };
+    Expr::Cast(qty, Box::new(Expr::Literal(value, span.clone())), span)
 }

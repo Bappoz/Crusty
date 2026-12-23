@@ -1,10 +1,14 @@
+#[cfg(not(target_family = "wasm"))]
 use crate::common::errors::{report::ToReport, system_error::SystemError};
+#[cfg(not(target_family = "wasm"))]
 use memmap2::Mmap;
+#[cfg(not(target_family = "wasm"))]
 use std::fs::File;
 use std::path::PathBuf;
 
 #[derive(Debug)]
 pub enum SourceData {
+    #[cfg(not(target_family = "wasm"))]
     Mapped(Mmap),
     Memory(String),
 }
@@ -14,6 +18,7 @@ impl SourceData {
     /// é garantida na construção via `from_path`; caso contrário, entra em panic.
     pub fn as_str(&self) -> &str {
         match self {
+            #[cfg(not(target_family = "wasm"))]
             SourceData::Mapped(mmap) => std::str::from_utf8(mmap).expect(
                 "SourceData::Mapped contains invalid UTF-8; \
                  ensure the file was opened through SourceFile::from_path, \
@@ -34,7 +39,7 @@ pub struct SourceFile {
 
 impl SourceFile {
     /// Lê um arquivo do disco via memory-map e retorna um `SourceFile` pronto para leitura.
-    #[allow(clippy::should_implement_trait)]
+    #[cfg(not(target_family = "wasm"))]
     pub fn from_path(path: PathBuf) -> Result<Self, Box<dyn ToReport>> {
         let file = File::open(&path).map_err(|e| {
             Box::new(SystemError {

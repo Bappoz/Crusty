@@ -1,14 +1,17 @@
 use crate::analyser::symbol_table::{Symbol, SymbolTable};
 use crate::common::ast::ast::{Program, QualifierType, Type};
 use crate::common::ast::decl::Decl;
-use crate::common::ast::expr::{Expr, Literal, MemberAccess};
+use crate::common::ast::expr::{BinOp, Expr, Literal, MemberAccess, UnOp};
 use crate::common::ast::stmt::Stmt;
 use crate::common::builtins::BuiltinsLibs;
 use crate::common::errors::error_data::Span;
+use crate::common::errors::report::ToReport;
 use crate::common::errors::types::{
     CompilerError, CompilerWarning, Diagnostic, SemanticError, SemanticErrorKind, SemanticWarning,
     SemanticWarningKind,
 };
+use crate::common::libc::{self, Count, FormatPiece, LibFunction};
+use crate::common::utils::char_utils::c_bytes;
 
 #[derive(Default, Debug)]
 pub struct SemanticAnalyser {
@@ -23,7 +26,8 @@ pub struct SemanticAnalyser {
     /// Profundidade de `switch` aninhados.
     /// Usada para validar `break` (switch aceita break, mas não continue).
     pub switch_depth: usize,
-    pub stdio_enabled: bool,
+    /// Cabeçalhos padrão incluídos, que liberam as funções da biblioteca.
+    pub builtins: BuiltinsLibs,
 }
 
 impl SemanticAnalyser {
@@ -35,13 +39,13 @@ impl SemanticAnalyser {
             warnings: Vec::new(),
             loop_depth: 0,
             switch_depth: 0,
-            stdio_enabled: false,
+            builtins: BuiltinsLibs::default(),
         }
     }
 
-    pub fn with_builtins(builtins: crate::common::builtins::BuiltinsLibs) -> Self {
+    pub fn with_builtins(builtins: BuiltinsLibs) -> Self {
         Self {
-            stdio_enabled: builtins.stdio,
+            builtins,
             ..Self::new()
         }
     }
@@ -73,22 +77,12 @@ impl SemanticAnalyser {
             Decl::GlobalVar(qty, name, init, span) => {
                 let resolved_qty = self.resolve_type(qty);
                 if let Some(expr) = init {
-                    let init_ty = self.analyse_expr(expr);
-                    if !types_compatible_for_assign(&resolved_qty.ty, &init_ty.ty) {
-                        self.diagnostics
-                            .push(CompilerError::Semantic(SemanticError {
-                                span: expr.span(),
-                                kind: SemanticErrorKind::TypeMismatch {
-                                    expected: type_name(&resolved_qty.ty),
-                                    found: type_name(&init_ty.ty),
-                                },
-                            }));
-                    }
+                    self.analyse_initializer(&resolved_qty, expr);
                 }
                 let symbol = Symbol {
                     name: name.clone(),
                     ty: resolved_qty.clone(),
-                    mutable: !resolved_qty.is_const,
+                    mutable: !is_read_only(&resolved_qty),
                     params: None,
                     decl_span: span.clone(),
                     prototype_only: false,
@@ -193,7 +187,7 @@ impl SemanticAnalyser {
                     let symbol = Symbol {
                         name: name.clone(),
                         ty: resolved_qty.clone(),
-                        mutable: !resolved_qty.is_const,
+                        mutable: !is_read_only(&resolved_qty),
                         params: None,
                         decl_span: span.clone(),
                         prototype_only: false,
@@ -272,35 +266,41 @@ impl SemanticAnalyser {
         match stmt {
             Stmt::VarDecl(qty, name, init, span) => {
                 let resolved_qty = self.resolve_type(qty);
-                let initialized = if let Some(expr) = init {
-                    let init_ty = self.analyse_expr(expr);
-                    if !types_compatible_for_assign(&resolved_qty.ty, &init_ty.ty) {
-                        self.diagnostics
-                            .push(CompilerError::Semantic(SemanticError {
-                                span: expr.span(),
-                                kind: SemanticErrorKind::TypeMismatch {
-                                    expected: type_name(&resolved_qty.ty),
-                                    found: type_name(&init_ty.ty),
-                                },
-                            }));
-                    }
-                    true
-                } else {
-                    false
-                };
+                // Em C o nome já vale dentro do próprio inicializador, como em
+                // `struct N *p = malloc(sizeof *p);`, então é declarado antes.
                 let symbol = Symbol {
                     name: name.clone(),
                     ty: resolved_qty.clone(),
-                    mutable: !resolved_qty.is_const,
+                    mutable: !is_read_only(&resolved_qty),
                     params: None,
                     decl_span: span.clone(),
                     prototype_only: false,
                     // Locais começam "não usadas"; a leitura marca `used = true`.
                     used: false,
-                    initialized,
+                    // Arrays e structs são preenchidos por partes: não há um
+                    // ponto único em que passem a estar inicializados.
+                    initialized: init.is_some()
+                        || matches!(resolved_qty.ty, Type::Array(..) | Type::Struct(_)),
                 };
                 if let Err(e) = self.sym.declare(symbol) {
                     self.diagnostics.push(e);
+                }
+                if let Some(expr) = init {
+                    self.analyse_initializer(&resolved_qty, expr);
+                }
+            }
+            Stmt::DeclList(decls, _) => {
+                for decl in decls {
+                    self.analyse_stmt(decl);
+                }
+            }
+            Stmt::StaticDecl(decl, _) => {
+                self.analyse_stmt(decl);
+                if let Stmt::VarDecl(_, name, _, _) = decl.as_ref() {
+                    // Sem inicializador, uma variável estática começa em zero.
+                    if let Some(symbol) = self.sym.lookup_mut(name) {
+                        symbol.initialized = true;
+                    }
                 }
             }
             Stmt::Block(stmts, _) => {
@@ -327,7 +327,7 @@ impl SemanticAnalyser {
                     }
                     (Some(expected), Some(e)) => {
                         let found_expr_qty = self.analyse_expr(e);
-                        if !types_compatible_for_assign(&expected.ty, &found_expr_qty.ty) {
+                        if !assignable(&expected.ty, e, &found_expr_qty.ty) {
                             self.diagnostics
                                 .push(CompilerError::Semantic(SemanticError {
                                     span: span.clone(),
@@ -352,14 +352,14 @@ impl SemanticAnalyser {
                 }
             }
             Stmt::If(cond, then, else_, _) => {
-                self.analyse_expr(cond);
+                self.analyse_condition(cond);
                 self.analyse_stmt(then);
                 if let Some(e) = else_ {
                     self.analyse_stmt(e);
                 }
             }
             Stmt::While(cond, body, _) => {
-                self.analyse_expr(cond);
+                self.analyse_condition(cond);
                 self.loop_depth += 1;
                 self.analyse_stmt(body);
                 self.loop_depth -= 1;
@@ -368,7 +368,7 @@ impl SemanticAnalyser {
                 self.loop_depth += 1;
                 self.analyse_stmt(body);
                 self.loop_depth -= 1;
-                self.analyse_expr(cond);
+                self.analyse_condition(cond);
             }
             Stmt::For(init, cond, inc, body, _) => {
                 self.sym.enter_scope();
@@ -376,7 +376,7 @@ impl SemanticAnalyser {
                     self.analyse_stmt(s);
                 }
                 if let Some(e) = cond {
-                    self.analyse_expr(e);
+                    self.analyse_condition(e);
                 }
                 if let Some(e) = inc {
                     self.analyse_expr(e);
@@ -391,7 +391,7 @@ impl SemanticAnalyser {
                 // Em C, o discriminante do switch deve ser de tipo inteiro ou enum.
                 let is_switch_ok = matches!(
                     disc_ty.ty,
-                    Type::Int | Type::Long | Type::Short | Type::Char | Type::Enum(_)
+                    Type::Int | Type::Long | Type::Short | Type::Char | Type::Bool | Type::Enum(_)
                 );
                 if !is_switch_ok {
                     self.diagnostics
@@ -474,25 +474,24 @@ impl SemanticAnalyser {
                 // sem disparar o aviso de "uso sem inicialização".
                 let lhs_ty = match lhs.as_ref() {
                     Expr::Ident(name, _) => self.assign_target_type(name, span),
-                    _ => self.analyse_expr(lhs),
+                    _ => self.analyse_place(lhs, span),
                 };
                 let rhs_ty = self.analyse_expr(rhs);
-                if !types_compatible_for_assign(&lhs_ty.ty, &rhs_ty.ty) {
-                    self.diagnostics
-                        .push(CompilerError::Semantic(SemanticError {
-                            span: span.clone(),
-                            kind: SemanticErrorKind::TypeMismatch {
-                                expected: type_name(&lhs_ty.ty),
-                                found: type_name(&rhs_ty.ty),
-                            },
-                        }));
+                if !assignable(&lhs_ty.ty, rhs, &rhs_ty.ty) {
+                    self.type_mismatch(span.clone(), type_name(&lhs_ty.ty), type_name(&rhs_ty.ty));
                 }
                 lhs_ty
             }
             Expr::Binary(l, op, r, span) => {
                 let lhs_ty = self.analyse_expr(l);
                 let rhs_ty = self.analyse_expr(r);
-                match binary_result_type(&lhs_ty.ty, op, &rhs_ty.ty) {
+                if matches!(op, BinOp::Eq | BinOp::Neq)
+                    && ((is_pointer(&lhs_ty.ty) && is_null_constant(r))
+                        || (is_pointer(&rhs_ty.ty) && is_null_constant(l)))
+                {
+                    return int_type();
+                }
+                match binary_result_type(&decay(&lhs_ty.ty), op, &decay(&rhs_ty.ty)) {
                     Ok(result_ty) => result_ty,
                     Err((expected, found)) => {
                         self.diagnostics
@@ -504,59 +503,111 @@ impl SemanticAnalyser {
                     }
                 }
             }
-            Expr::Unary(op, e, _) => {
-                let inner_ty = self.analyse_expr(e);
-                match op {
-                    crate::common::ast::expr::UnOp::AddrOf => QualifierType {
-                        ty: Type::Pointer(Box::new(inner_ty.ty)),
-                        is_const: false,
-                        is_unsigned: false,
-                    },
-                    crate::common::ast::expr::UnOp::Deref => match inner_ty.ty {
-                        Type::Pointer(base) | Type::Array(base, _) => QualifierType {
-                            ty: *base,
-                            is_const: inner_ty.is_const,
-                            is_unsigned: inner_ty.is_unsigned,
-                        },
-                        _ => inner_ty,
-                    },
-                    _ => inner_ty,
+            Expr::Unary(UnOp::AddrOf, e, _) => {
+                // Tomar o endereço não lê a variável; quem recebe o ponteiro
+                // pode inicializá-la.
+                if let Expr::Ident(name, _) = e.as_ref() {
+                    if let Some(symbol) = self.sym.lookup_mut(name) {
+                        symbol.initialized = true;
+                    }
+                }
+                let inner = self.analyse_expr(e);
+                QualifierType {
+                    ty: Type::Pointer(Box::new(inner.ty)),
+                    ..inner
                 }
             }
-            Expr::Prefix(_, e, _) | Expr::Postfix(_, e, _) => self.analyse_expr(e),
-            Expr::CompoundAssign(_, lhs, rhs, _) => {
-                let lhs_ty = self.analyse_expr(lhs);
-                self.analyse_expr(rhs);
+            Expr::Unary(op, e, span) => {
+                let inner = self.analyse_expr(e);
+                let ty = decay(&inner.ty);
+                let expected = match op {
+                    UnOp::Deref => match ty {
+                        Type::Pointer(base) if *base != Type::Void => {
+                            return QualifierType { ty: *base, ..inner };
+                        }
+                        _ => "pointer",
+                    },
+                    UnOp::Not if is_scalar(&ty) => return int_type(),
+                    UnOp::Not => "scalar",
+                    UnOp::Neg if is_numeric(&ty) => {
+                        return QualifierType {
+                            ty: numeric_promotion(&ty, &Type::Int),
+                            is_const: false,
+                            is_unsigned: inner.is_unsigned,
+                        }
+                    }
+                    UnOp::Neg => "numeric",
+                    _ if is_integer(&ty) => {
+                        return QualifierType {
+                            ty: numeric_promotion(&ty, &Type::Int),
+                            is_const: false,
+                            is_unsigned: inner.is_unsigned,
+                        }
+                    }
+                    _ => "integer",
+                };
+                self.type_mismatch(span.clone(), expected.to_string(), type_name(&inner.ty));
+                unknown_type()
+            }
+            Expr::Prefix(_, e, span) | Expr::Postfix(_, e, span) => {
+                let ty = self.analyse_place(e, span);
+                if !is_numeric(&ty.ty) && !matches!(ty.ty, Type::Pointer(_)) {
+                    self.type_mismatch(
+                        span.clone(),
+                        "numeric or pointer".to_string(),
+                        type_name(&ty.ty),
+                    );
+                }
+                ty
+            }
+            Expr::CompoundAssign(op, lhs, rhs, span) => {
+                let lhs_ty = self.analyse_place(lhs, span);
+                let rhs_ty = self.analyse_expr(rhs);
+                let result = binary_result_type(&lhs_ty.ty, op, &decay(&rhs_ty.ty));
+                match result {
+                    Ok(result) if types_compatible_for_assign(&lhs_ty.ty, &result.ty) => {}
+                    Ok(result) => {
+                        self.type_mismatch(
+                            span.clone(),
+                            type_name(&lhs_ty.ty),
+                            type_name(&result.ty),
+                        );
+                    }
+                    Err((expected, found)) => self.type_mismatch(span.clone(), expected, found),
+                }
                 lhs_ty
+            }
+            Expr::Comma(first, second, _) => {
+                self.analyse_expr(first);
+                self.analyse_expr(second)
+            }
+            Expr::InitList(items, span) => {
+                // O parser só aceita `{...}` como inicializador, tratado em
+                // `analyse_initializer`.
+                for item in items {
+                    self.analyse_expr(item);
+                }
+                self.type_mismatch(span.clone(), "expression".into(), "{...}".into());
+                unknown_type()
             }
             Expr::Cast(qty, e, _) => {
                 self.analyse_expr(e);
                 self.resolve_type(qty)
             }
             Expr::Sizeof(e, _) => {
+                // O operando não é avaliado: nada nele conta como leitura.
+                let warnings = self.warnings.len();
                 self.analyse_expr(e);
-                uint_type()
+                self.warnings.truncate(warnings);
+                size_type()
             }
-            Expr::SizeofType(_, _) => uint_type(),
+            Expr::SizeofType(_, _) => size_type(),
             Expr::Call(callee, args, span) => {
                 if let Expr::Ident(name, id_span) = callee.as_ref() {
-                    if name == "printf" {
-                        if !self.stdio_enabled {
-                            self.diagnostics
-                                .push(CompilerError::Semantic(SemanticError {
-                                    span: id_span.clone(),
-                                    kind: SemanticErrorKind::MissingLibraryHeader {
-                                        header: "stdio.h".to_string(),
-                                        symbol: "printf".to_string(),
-                                    },
-                                }));
-                            for a in args {
-                                self.analyse_expr(a);
-                            }
-                            return unknown_type();
+                    if self.sym.lookup(name).is_none() {
+                        if let Some(function) = libc::lookup(name) {
+                            return self.analyse_library_call(name, function, args, span, id_span);
                         }
-
-                        return self.analyse_printf_call(args, span, id_span);
                     }
 
                     match self.sym.lookup(name) {
@@ -588,38 +639,7 @@ impl SemanticAnalyser {
                                     return unknown_type();
                                 }
                                 Some(param_types) => {
-                                    if param_types.len() != args.len() {
-                                        self.diagnostics.push(CompilerError::Semantic(
-                                            SemanticError {
-                                                span: span.clone(),
-                                                kind: SemanticErrorKind::ArityMismatch {
-                                                    expected: param_types.len(),
-                                                    found: args.len(),
-                                                },
-                                            },
-                                        ));
-                                    }
-
-                                    for (i, a) in args.iter().enumerate() {
-                                        let arg_ty = self.analyse_expr(a);
-                                        if i < param_types.len() {
-                                            let param_ty = &param_types[i];
-                                            if !types_compatible_for_assign(
-                                                &param_ty.ty,
-                                                &arg_ty.ty,
-                                            ) {
-                                                self.diagnostics.push(CompilerError::Semantic(
-                                                    SemanticError {
-                                                        span: a.span(),
-                                                        kind: SemanticErrorKind::TypeMismatch {
-                                                            expected: type_name(&param_ty.ty),
-                                                            found: type_name(&arg_ty.ty),
-                                                        },
-                                                    },
-                                                ));
-                                            }
-                                        }
-                                    }
+                                    self.analyse_args(&param_types, args, span, false);
 
                                     return QualifierType {
                                         ty: ret_ty_clone.ty,
@@ -642,8 +662,6 @@ impl SemanticAnalyser {
                 let arr_ty = self.analyse_expr(arr);
                 let idx_ty = self.analyse_expr(idx);
 
-                let is_integer =
-                    |t: &Type| matches!(t, Type::Int | Type::Long | Type::Short | Type::Char);
                 if !is_integer(&idx_ty.ty) {
                     self.diagnostics
                         .push(CompilerError::Semantic(SemanticError {
@@ -675,7 +693,7 @@ impl SemanticAnalyser {
             Expr::Ternary(cond, then, else_, span) => {
                 let cond_ty = self.analyse_expr(cond);
                 // 1. A condição deve ser um tipo escalar (numérico, ponteiro ou enum)
-                if !is_scalar(&cond_ty.ty) {
+                if !is_scalar(&decay(&cond_ty.ty)) {
                     self.diagnostics
                         .push(CompilerError::Semantic(SemanticError {
                             span: cond.span(),
@@ -687,8 +705,20 @@ impl SemanticAnalyser {
                     return unknown_type();
                 }
 
-                let then_ty = self.analyse_expr(then);
-                let else_ty = self.analyse_expr(else_);
+                let decayed = |qty: QualifierType| QualifierType {
+                    ty: decay(&qty.ty),
+                    ..qty
+                };
+                let then_ty = decayed(self.analyse_expr(then));
+                let else_ty = decayed(self.analyse_expr(else_));
+
+                // `p ? p : 0`: o zero literal é um ponteiro nulo.
+                if is_pointer(&then_ty.ty) && is_null_constant(else_) {
+                    return then_ty;
+                }
+                if is_pointer(&else_ty.ty) && is_null_constant(then) {
+                    return else_ty;
+                }
 
                 // 2. Verificar compatibilidade entre os ramos then/else
                 if !ternary_branches_compatible(&then_ty.ty, &else_ty.ty) {
@@ -707,7 +737,10 @@ impl SemanticAnalyser {
                 ternary_result_type(&then_ty, &else_ty)
             }
             Expr::Member(obj, access_kind, field_name, span) => {
-                let left_type = self.analyse_expr(obj);
+                let mut left_type = self.analyse_expr(obj);
+                if matches!(access_kind, MemberAccess::Pointer) {
+                    left_type.ty = decay(&left_type.ty);
+                }
 
                 let struct_name = match access_kind {
                     MemberAccess::Direct => match &left_type.ty {
@@ -766,7 +799,13 @@ impl SemanticAnalyser {
                 };
 
                 match fields.iter().find(|(_, name)| name == field_name) {
-                    Some((field_type, _)) => field_type.clone(),
+                    Some((field_type, _)) => {
+                        let field = self.resolve_type(field_type);
+                        QualifierType {
+                            is_const: field.is_const || left_type.is_const,
+                            ..field
+                        }
+                    }
                     None => {
                         self.diagnostics
                             .push(CompilerError::Semantic(SemanticError {
@@ -784,25 +823,285 @@ impl SemanticAnalyser {
     }
 
     fn resolve_type(&self, qty: &QualifierType) -> QualifierType {
+        let mut is_const = qty.is_const;
+        let mut is_unsigned = qty.is_unsigned;
+        let ty = self.resolve_type_inner(&qty.ty, &mut is_const, &mut is_unsigned);
         QualifierType {
-            ty: self.resolve_type_inner(&qty.ty),
-            is_const: qty.is_const,
-            is_unsigned: qty.is_unsigned,
+            ty,
+            is_const,
+            is_unsigned,
         }
     }
 
-    fn resolve_type_inner(&self, ty: &Type) -> Type {
+    /// Troca aliases pelo tipo real, acumulando os qualificadores do `typedef`
+    /// (`typedef unsigned int u32;` torna `u32 x` sem sinal).
+    fn resolve_type_inner(&self, ty: &Type, is_const: &mut bool, is_unsigned: &mut bool) -> Type {
         match ty {
-            Type::Array(inner, size) => {
-                Type::Array(Box::new(self.resolve_type_inner(inner)), *size)
-            }
-            Type::Pointer(inner) => Type::Pointer(Box::new(self.resolve_type_inner(inner))),
-            Type::Alias(name) => self
-                .sym
-                .lookup_type_alias(name)
-                .map(|resolved| self.resolve_type(resolved).ty)
-                .unwrap_or_else(|| Type::Alias(name.clone())),
+            Type::Array(inner, size) => Type::Array(
+                Box::new(self.resolve_type_inner(inner, is_const, is_unsigned)),
+                *size,
+            ),
+            Type::Pointer(inner) => Type::Pointer(Box::new(self.resolve_type_inner(
+                inner,
+                is_const,
+                is_unsigned,
+            ))),
+            Type::Alias(name) => match self.sym.lookup_type_alias(name) {
+                // O alias já foi resolvido ao ser registrado.
+                Some(resolved) => {
+                    *is_const |= resolved.is_const;
+                    *is_unsigned |= resolved.is_unsigned;
+                    resolved.ty.clone()
+                }
+                None => Type::Alias(name.clone()),
+            },
             other => other.clone(),
+        }
+    }
+
+    fn type_mismatch(&mut self, span: Span, expected: String, found: String) {
+        self.diagnostics
+            .push(CompilerError::Semantic(SemanticError {
+                span,
+                kind: SemanticErrorKind::TypeMismatch { expected, found },
+            }));
+    }
+
+    /// Condição de `if`/`while`/`for`: precisa ser comparável com zero.
+    fn analyse_condition(&mut self, cond: &Expr) {
+        let ty = self.analyse_expr(cond);
+        let failed = matches!(ty.ty, Type::Void) && !self.diagnostics.is_empty();
+        if !failed && !is_scalar(&ty.ty) {
+            self.type_mismatch(cond.span(), "scalar".to_string(), type_name(&ty.ty));
+        }
+    }
+
+    /// Alvo de `=`, `+=`, `++` ou `--`: precisa ser algo que se possa escrever.
+    fn analyse_place(&mut self, target: &Expr, span: &Span) -> QualifierType {
+        let ty = self.analyse_expr(target);
+        let name = match target {
+            Expr::Ident(name, _) => {
+                let read_only = self.sym.lookup(name).is_some_and(|s| !s.mutable);
+                read_only.then(|| name.clone())
+            }
+            Expr::Member(_, _, field, _) => is_read_only(&ty).then(|| field.clone()),
+            Expr::Index(..) | Expr::Unary(UnOp::Deref, ..) => {
+                is_read_only(&ty).then(|| "*".to_string())
+            }
+            _ => {
+                self.type_mismatch(span.clone(), "lvalue".into(), "temporary value".into());
+                None
+            }
+        };
+        if let Some(name) = name {
+            self.diagnostics
+                .push(CompilerError::Semantic(SemanticError {
+                    span: span.clone(),
+                    kind: SemanticErrorKind::AssignToConst(name),
+                }));
+        }
+        ty
+    }
+
+    /// Confere um inicializador contra o tipo declarado, entrando em `{...}`.
+    fn analyse_initializer(&mut self, target: &QualifierType, init: &Expr) {
+        let part = |ty: Type| QualifierType {
+            ty,
+            is_const: target.is_const,
+            is_unsigned: target.is_unsigned,
+        };
+        match (&target.ty, init) {
+            (Type::Array(inner, Some(size)), Expr::Literal(Literal::String(text), span))
+                if matches!(**inner, Type::Char) =>
+            {
+                // O terminador pode ficar de fora; o texto, não.
+                let length = c_bytes(text).len();
+                if length > *size {
+                    self.type_mismatch(
+                        span.clone(),
+                        type_name(&target.ty),
+                        format!("char[{}]", length + 1),
+                    );
+                }
+            }
+            (Type::Array(inner, size), Expr::InitList(items, span)) => {
+                if size.is_some_and(|size| items.len() > size) {
+                    self.type_mismatch(
+                        span.clone(),
+                        type_name(&target.ty),
+                        format!("{} values", items.len()),
+                    );
+                }
+                let element = part((**inner).clone());
+                for item in items {
+                    self.analyse_initializer(&element, item);
+                }
+            }
+            (Type::Struct(name), Expr::InitList(items, span)) => {
+                let Some(fields) = self.sym.lookup_struct(name).map(<[_]>::to_vec) else {
+                    self.diagnostics
+                        .push(CompilerError::Semantic(SemanticError {
+                            span: span.clone(),
+                            kind: SemanticErrorKind::UndefinedStruct(name.clone()),
+                        }));
+                    return;
+                };
+                if items.len() > fields.len() {
+                    self.type_mismatch(
+                        span.clone(),
+                        type_name(&target.ty),
+                        format!("{} values", items.len()),
+                    );
+                }
+                for ((field, _), item) in fields.iter().zip(items) {
+                    let field = self.resolve_type(field);
+                    self.analyse_initializer(&field, item);
+                }
+            }
+            (_, Expr::InitList(items, _)) if items.len() == 1 => {
+                self.analyse_initializer(target, &items[0]);
+            }
+            _ => {
+                let found = self.analyse_expr(init);
+                if !assignable(&target.ty, init, &found.ty) {
+                    self.type_mismatch(init.span(), type_name(&target.ty), type_name(&found.ty));
+                }
+            }
+        }
+    }
+
+    /// Confere quantidade e tipos dos argumentos de uma chamada.
+    fn analyse_args(
+        &mut self,
+        params: &[QualifierType],
+        args: &[Expr],
+        span: &Span,
+        variadic: bool,
+    ) -> Vec<QualifierType> {
+        if args.len() < params.len() || (args.len() > params.len() && !variadic) {
+            self.diagnostics
+                .push(CompilerError::Semantic(SemanticError {
+                    span: span.clone(),
+                    kind: SemanticErrorKind::ArityMismatch {
+                        expected: params.len(),
+                        found: args.len(),
+                    },
+                }));
+        }
+        let mut types = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let found = self.analyse_expr(arg);
+            if let Some(param) = params.get(i) {
+                if !assignable(&param.ty, arg, &found.ty) {
+                    self.type_mismatch(arg.span(), type_name(&param.ty), type_name(&found.ty));
+                }
+            }
+            types.push(found);
+        }
+        types
+    }
+
+    fn analyse_library_call(
+        &mut self,
+        name: &str,
+        function: LibFunction,
+        args: &[Expr],
+        span: &Span,
+        id_span: &Span,
+    ) -> QualifierType {
+        if !self.builtins.includes(function.header) {
+            self.diagnostics
+                .push(CompilerError::Semantic(SemanticError {
+                    span: id_span.clone(),
+                    kind: SemanticErrorKind::MissingLibraryHeader {
+                        header: function.header.to_string(),
+                        symbol: name.to_string(),
+                    },
+                }));
+            for arg in args {
+                self.analyse_expr(arg);
+            }
+            return unknown_type();
+        }
+
+        let types = self.analyse_args(&function.params, args, span, function.variadic);
+        if let ("printf", Some(Expr::Literal(Literal::String(format), format_span))) =
+            (name, args.first())
+        {
+            self.check_format(format, format_span, &args[1..], &types[1..]);
+        }
+        function.ret
+    }
+
+    /// Confere os argumentos do `printf` contra o formato. Classe errada (texto
+    /// onde se espera número) é erro; só o tamanho errado é aviso, como no gcc.
+    fn check_format(&mut self, format: &str, span: &Span, args: &[Expr], types: &[QualifierType]) {
+        let pieces = match libc::parse_format(&c_bytes(format)) {
+            Ok(pieces) => pieces,
+            Err(conversion) => {
+                self.type_mismatch(
+                    span.clone(),
+                    "printf conversion".to_string(),
+                    format!("%{conversion}"),
+                );
+                return;
+            }
+        };
+
+        // (conversão, precisa de 64 bits) de cada argumento consumido.
+        let mut expected: Vec<(u8, bool)> = Vec::new();
+        for piece in &pieces {
+            if let FormatPiece::Spec(spec) = piece {
+                for count in [spec.width, spec.precision] {
+                    if count == Count::Argument {
+                        expected.push((b'd', false));
+                    }
+                }
+                expected.push((spec.conversion, spec.length > 0));
+            }
+        }
+        if args.len() < expected.len() {
+            self.diagnostics
+                .push(CompilerError::Semantic(SemanticError {
+                    span: span.clone(),
+                    kind: SemanticErrorKind::ArityMismatch {
+                        expected: expected.len() + 1,
+                        found: args.len() + 1,
+                    },
+                }));
+        }
+
+        for ((conversion, long), (arg, found)) in expected.into_iter().zip(args.iter().zip(types)) {
+            let ty = decay(&found.ty);
+            let (matches, wanted) = match conversion {
+                b's' => (is_string_like(&ty), "char*"),
+                b'p' => (is_pointer(&ty), "pointer"),
+                b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+                    (matches!(ty, Type::Float | Type::Double), "double")
+                }
+                _ => (is_integer(&ty), if long { "long" } else { "int" }),
+            };
+            // `void` num argumento que já deu erro é só consequência dele.
+            let already_reported = ty == Type::Void
+                && self
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.to_report().span == Some(arg.span()));
+            if already_reported {
+                continue;
+            }
+            if !matches {
+                self.type_mismatch(arg.span(), wanted.to_string(), type_name(&found.ty));
+            } else if is_integer(&ty) && long != (ty == Type::Long) {
+                self.warnings
+                    .push(CompilerWarning::Semantic(SemanticWarning {
+                        span: arg.span(),
+                        kind: SemanticWarningKind::FormatMismatch {
+                            expected: wanted.to_string(),
+                            found: type_name(&found.ty),
+                        },
+                    }));
+            }
         }
     }
 
@@ -850,91 +1149,6 @@ impl SemanticAnalyser {
                         }));
                 }
             }
-        }
-    }
-
-    fn analyse_printf_call(&mut self, args: &[Expr], span: &Span, id_span: &Span) -> QualifierType {
-        if args.is_empty() {
-            self.diagnostics
-                .push(CompilerError::Semantic(SemanticError {
-                    span: span.clone(),
-                    kind: SemanticErrorKind::ArityMismatch {
-                        expected: 1,
-                        found: 0,
-                    },
-                }));
-            return unknown_type();
-        }
-
-        let fmt_ty = self.analyse_expr(&args[0]);
-        if !is_string_like(&fmt_ty.ty) {
-            self.diagnostics
-                .push(CompilerError::Semantic(SemanticError {
-                    span: args[0].span(),
-                    kind: SemanticErrorKind::TypeMismatch {
-                        expected: "char*".to_string(),
-                        found: type_name(&fmt_ty.ty),
-                    },
-                }));
-        }
-
-        match args.len() {
-            1 => {}
-            2 => {
-                let arg_ty = self.analyse_expr(&args[1]);
-                if let Expr::Literal(Literal::String(fmt), _) = &args[0] {
-                    let needs_pointer = fmt.contains("%s");
-                    let needs_scalar = fmt.contains("%d")
-                        || fmt.contains("%i")
-                        || fmt.contains("%u")
-                        || fmt.contains("%c");
-
-                    if needs_pointer && !is_string_like(&arg_ty.ty) {
-                        self.diagnostics
-                            .push(CompilerError::Semantic(SemanticError {
-                                span: args[1].span(),
-                                kind: SemanticErrorKind::TypeMismatch {
-                                    expected: "char*".to_string(),
-                                    found: type_name(&arg_ty.ty),
-                                },
-                            }));
-                    } else if needs_scalar && !is_scalar(&arg_ty.ty) {
-                        self.diagnostics
-                            .push(CompilerError::Semantic(SemanticError {
-                                span: args[1].span(),
-                                kind: SemanticErrorKind::TypeMismatch {
-                                    expected: "scalar".to_string(),
-                                    found: type_name(&arg_ty.ty),
-                                },
-                            }));
-                    }
-                } else if !is_scalar(&arg_ty.ty) && !is_string_like(&arg_ty.ty) {
-                    self.diagnostics
-                        .push(CompilerError::Semantic(SemanticError {
-                            span: args[1].span(),
-                            kind: SemanticErrorKind::TypeMismatch {
-                                expected: "scalar".to_string(),
-                                found: type_name(&arg_ty.ty),
-                            },
-                        }));
-                }
-            }
-            n => {
-                self.diagnostics
-                    .push(CompilerError::Semantic(SemanticError {
-                        span: id_span.clone(),
-                        kind: SemanticErrorKind::ArityMismatch {
-                            expected: 2,
-                            found: n,
-                        },
-                    }));
-            }
-        }
-
-        QualifierType {
-            ty: Type::Int,
-            is_const: false,
-            is_unsigned: false,
         }
     }
 }
@@ -1007,26 +1221,76 @@ fn unknown_type() -> QualifierType {
     }
 }
 
-fn uint_type() -> QualifierType {
+fn size_type() -> QualifierType {
     QualifierType {
-        ty: Type::Int,
+        ty: Type::Long,
         is_const: false,
         is_unsigned: true,
     }
 }
 
+fn int_type() -> QualifierType {
+    QualifierType {
+        ty: Type::Int,
+        is_const: false,
+        is_unsigned: false,
+    }
+}
+
 fn is_string_like(ty: &Type) -> bool {
-    matches!(ty, Type::Pointer(inner) if matches!(&**inner, Type::Char))
+    matches!(ty, Type::Pointer(inner) if matches!(&**inner, Type::Char | Type::Void))
 }
 
 // ── Type helpers ────────────────────────────────────────────────────────────
 
-/// Retorna `true` se o tipo é numérico (inteiro ou ponto flutuante).
-fn is_numeric(ty: &Type) -> bool {
+/// Tipo de um valor quando usado em expressão: um array vira ponteiro para o
+/// primeiro elemento.
+fn decay(ty: &Type) -> Type {
+    match ty {
+        Type::Array(inner, _) => Type::Pointer(inner.clone()),
+        other => other.clone(),
+    }
+}
+
+/// `const T` impede a escrita, mas `const T *p` só protege o que `p` aponta.
+fn is_read_only(qty: &QualifierType) -> bool {
+    fn holds_pointer(ty: &Type) -> bool {
+        match ty {
+            Type::Pointer(_) => true,
+            Type::Array(inner, _) => holds_pointer(inner),
+            _ => false,
+        }
+    }
+    qty.is_const && !holds_pointer(&qty.ty)
+}
+
+/// Constante de ponteiro nulo: `0` ou `(void*)0`.
+fn is_null_constant(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Literal::Int(0), _) => true,
+        Expr::Cast(qty, inner, _) => {
+            matches!(&qty.ty, Type::Pointer(p) if **p == Type::Void) && is_null_constant(inner)
+        }
+        _ => false,
+    }
+}
+
+/// `target = value` é válido? Considera decaimento de array e ponteiro nulo.
+fn assignable(target: &Type, value: &Expr, found: &Type) -> bool {
+    types_compatible_for_assign(target, &decay(found))
+        || (matches!(target, Type::Pointer(_)) && is_null_constant(value))
+}
+
+fn is_integer(ty: &Type) -> bool {
     matches!(
         ty,
-        Type::Int | Type::Long | Type::Short | Type::Char | Type::Float | Type::Double
+        Type::Int | Type::Long | Type::Short | Type::Char | Type::Bool | Type::Enum(_)
     )
+}
+
+/// Retorna `true` se o tipo é numérico (inteiro ou ponto flutuante).
+fn is_numeric(ty: &Type) -> bool {
+    is_integer(ty) || matches!(ty, Type::Float | Type::Double)
 }
 
 /// Retorna `true` se o tipo é ponteiro ou array (array decai para ponteiro em C).
@@ -1037,7 +1301,7 @@ fn is_pointer(ty: &Type) -> bool {
 /// Retorna `true` se o tipo é escalar (numérico, ponteiro ou enum).
 /// Enums são tipos inteiros em C e são válidos como condições.
 fn is_scalar(ty: &Type) -> bool {
-    is_numeric(ty) || is_pointer(ty) || matches!(ty, Type::Enum(_))
+    is_numeric(ty) || is_pointer(ty)
 }
 
 /// Converte `Type` em string legível para mensagens de erro.
@@ -1050,6 +1314,7 @@ fn type_name(ty: &Type) -> String {
         Type::Float => "float".into(),
         Type::Double => "double".into(),
         Type::Void => "void".into(),
+        Type::Bool => "_Bool".into(),
         Type::Pointer(inner) => format!("{}*", type_name(inner)),
         Type::Array(inner, size) => match size {
             Some(size) => format!("{}[{size}]", type_name(inner)),
@@ -1096,7 +1361,8 @@ fn types_compatible_for_assign(lhs: &Type, rhs: &Type) -> bool {
         return true;
     }
     if let (Type::Pointer(l_inner), Type::Pointer(r_inner)) = (lhs, rhs) {
-        return l_inner == r_inner;
+        // `void*` converte de e para qualquer ponteiro de dados.
+        return l_inner == r_inner || **l_inner == Type::Void || **r_inner == Type::Void;
     }
     false
 }
@@ -1139,18 +1405,14 @@ fn ternary_result_type(then_ty: &QualifierType, else_ty: &QualifierType) -> Qual
 /// - Lógicos (`&&`, `||`): escalar OP escalar → `Int`.
 fn binary_result_type(
     lhs: &Type,
-    op: &crate::common::ast::expr::BinOp,
+    op: &BinOp,
     rhs: &Type,
 ) -> Result<QualifierType, (String, String)> {
-    use crate::common::ast::expr::BinOp;
-
     let make = |ty: Type| QualifierType {
         ty,
         is_const: false,
         is_unsigned: false,
     };
-
-    let is_integer = |t: &Type| matches!(t, Type::Int | Type::Long | Type::Short | Type::Char);
 
     match op {
         // ── Adição e Subtração ───────────────────────────────────────────────
@@ -1166,6 +1428,10 @@ fn binary_result_type(
             // inteiro + ponteiro → ponteiro (só para Add)
             if is_integer(lhs) && is_pointer(rhs) && matches!(op, BinOp::Add) {
                 return Ok(make(rhs.clone()));
+            }
+            // ponteiro - ponteiro → distância em elementos
+            if is_pointer(lhs) && lhs == rhs && matches!(op, BinOp::Sub) {
+                return Ok(make(Type::Long));
             }
             Err((
                 "numeric or pointer".into(),

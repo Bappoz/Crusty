@@ -42,6 +42,10 @@ pub fn is_whitespace(c: char) -> bool {
 pub fn resolve_escape(c: char) -> Option<char> {
     match c {
         'n' => Some('\n'),
+        'a' => Some('\x07'),
+        'b' => Some('\x08'),
+        'f' => Some('\x0c'),
+        'v' => Some('\x0b'),
         't' => Some('\t'),
         'r' => Some('\r'),
         '\\' => Some('\\'),
@@ -50,4 +54,38 @@ pub fn resolve_escape(c: char) -> Option<char> {
         '0' => Some('\0'),
         _ => None,
     }
+}
+
+/// Base da faixa de uso privado onde ficam os bytes `0x80..=0xff` escritos por
+/// escape (`\xff`). Literais são guardados como `String`, e nela esses bytes
+/// soltos não seriam UTF-8 válido.
+const RAW_BYTE_BASE: u32 = 0xF700;
+
+/// Representa um byte vindo de escape como `char`; o inverso é [`c_bytes`].
+pub fn byte_to_char(byte: u8) -> char {
+    if byte < 0x80 {
+        byte as char
+    } else {
+        char::from_u32(RAW_BYTE_BASE + byte as u32).unwrap_or('\0')
+    }
+}
+
+/// Valor de `'c'` em C: `char` tem sinal em x86-64.
+pub fn char_value(c: char) -> i64 {
+    match c as u32 {
+        code @ 0xF780..=0xF7FF => (code - RAW_BYTE_BASE) as u8 as i8 as i64,
+        code => code as i64,
+    }
+}
+
+/// Bytes que a string ocupa na memória do programa C, sem o terminador.
+pub fn c_bytes(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match c as u32 {
+            code @ 0xF780..=0xF7FF => bytes.push((code - RAW_BYTE_BASE) as u8),
+            _ => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    bytes
 }
