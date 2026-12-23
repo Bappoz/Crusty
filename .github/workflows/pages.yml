@@ -1,4 +1,4 @@
-# Publica a documentação (branch gh-pages) e o playground (branch master) juntos.
+# Publica a documentação (branch gh-pages) e o playground (branch developer) juntos.
 # O mesmo arquivo existe nas duas branches: um push em qualquer uma atualiza o site.
 name: Deploy GitHub Pages
 
@@ -31,7 +31,7 @@ jobs:
       - name: Checkout compiler
         uses: actions/checkout@v4
         with:
-          ref: master
+          ref: developer
           path: compiler
 
       - uses: dtolnay/rust-toolchain@stable
